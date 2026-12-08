@@ -203,7 +203,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
                   const { result } = await browserTokenLogin({
                     url: LOGIN_URL,
                     signal,
-                    timeoutMs: option("loginTimeoutMs", 5 * 60_000),
+                    timeoutMs: Number(option("loginTimeoutMs", 5 * 60_000)) || 5 * 60_000,
                     onCapture: async ({ token, href }) => {
                       const v = await verifyToken(token)
                       if (!v.ok) return { done: false, error: `令牌不可用：${v.reason}` }

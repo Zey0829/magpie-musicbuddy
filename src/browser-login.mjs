@@ -185,7 +185,10 @@ async function cdpBanner(wsUrl, text, tone = "info") {
  * 打开一次性 Chromium profile 登录 musicbuddy.cn，轮询 localStorage token，
  * 拿到后交 onCapture({token, href}) 验证+落盘；onCapture 返回 {done:true,result} 时关闭窗口。
  */
-export async function browserTokenLogin({ url, timeoutMs = 5 * 60_000, signal, browser, onCapture }) {
+export async function browserTokenLogin({ url, timeoutMs, signal, browser, onCapture }) {
+  // 宿主 option() 可能返回 "" / "0" / null —— Date.now()+"" 会变字符串导致循环不跑。
+  const ms = Number(timeoutMs)
+  const effectiveMs = Number.isFinite(ms) && ms > 1000 ? ms : 5 * 60_000
   const found = browser ?? findBrowser()
   if (!found?.path) throw new Error("没有可用的 Chromium 浏览器（Chrome / Edge / QQ / 360 都没找到）")
   const profile = mkdtempSync(join(tmpdir(), "musicbuddy-login-"))
@@ -210,7 +213,7 @@ export async function browserTokenLogin({ url, timeoutMs = 5 * 60_000, signal, b
     try { child.kill() } catch {}
     try { rmSync(profile, { recursive: true, force: true }) } catch {}
   }
-  const deadline = Date.now() + timeoutMs
+  const deadline = Date.now() + effectiveMs
   try {
     let pageWs = ""
     while (Date.now() < deadline) {
