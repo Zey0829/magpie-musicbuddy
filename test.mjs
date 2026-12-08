@@ -56,6 +56,20 @@ test("credsOf: cookie 头提取", () => {
   const c = credsOf({ access: "cookie:tme-header-token=XYZ; other=1" })
   assert.equal(c.token, "XYZ")
 })
+test("credsOf: 0.1.3 及更早的旧账号记录（accountId 只在顶层）仍可读出 X-Account-Id", () => {
+  // 老凭据是 0.1.1/0.1.2 写的：顶层 accountId=数字，metadata 里没有 accountId。
+  // 新版若只读 metadata.accountId 会把有效账号误判成「缺 X-Account-Id」。
+  const c = credsOf({
+    type: "oauth", access: "token:legacy", uid: "5491001", accountId: "5491001",
+    metadata: { kind: "token", token: "legacy", uid: "5491001", displayName: "歌手", phone: "", source: "" },
+  })
+  assert.equal(c.token, "legacy")
+  assert.equal(c.accountId, "5491001")
+})
+test("credsOf: 新版 metadata.accountId 优先于顶层", () => {
+  const c = credsOf({ access: "token:t", accountId: "显示名", metadata: { accountId: "8888" } })
+  assert.equal(c.accountId, "8888")
+})
 test("recordOf/successOf: 顶层字段 + expires 必须是 0", () => {
   const r = successOf({ token: "t", uid: "u", displayName: "n" })
   assert.equal(r.type, "success")

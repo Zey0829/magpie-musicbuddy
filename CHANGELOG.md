@@ -4,7 +4,13 @@
 
 整合发布：把 PR #2（Zey0829，原标 0.2.0）的契约合规与正确性修复并入 0.1.3 主线，
 保留 0.1.3 的倍率 badge（rate 字段）、X-Account-Id 全链路透传与 401 分流。
-测试 62/62 通过；版本号按主线顺序取 0.1.4，不跳号。
+版本号按主线顺序取 0.1.4，不跳号。
+
+### Fixed（整合期）
+- **旧账号凭据（0.1.2 及更早）不再被误判成「缺 X-Account-Id」**。那些记录的
+  `accountId` 只在顶层、`metadata` 里没有；PR 新版只读 `metadata.accountId`，
+  导致本机有效登录态在整合后报「缺账号 ID」、`quota musicbuddy` 返回 error。
+  修复：`credsOf` 回退链补上顶层 `auth.accountId`。64 单测（+2 迁移回归）通过。
 
 ## 0.2.0
 

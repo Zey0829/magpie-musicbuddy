@@ -29,7 +29,10 @@ export function credsOf(auth) {
   return {
     token,
     uid,
-    accountId: String(meta.accountId ?? auth.mbAccountId ?? ""),
+    // ⚠ 兼容 0.1.3 及更早写的账号记录：accountId 在顶层，metadata 里没有。
+    //   新版 recordOf 写到 metadata.accountId，但旧凭据不会被重写；只读 meta.accountId
+    //   会把老账号误判成「缺 X-Account-Id」，登录态明明有效却发不出消息。
+    accountId: String(meta.accountId ?? auth.mbAccountId ?? auth.accountId ?? ""),
     displayName: String(meta.displayName ?? auth.accountId ?? auth.name ?? ""),
     phone: String(meta.phone ?? ""),
     source: String(meta.source ?? ""),
