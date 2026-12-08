@@ -1,0 +1,232 @@
+// 隔离 Chromium 浏览器登录，CDP 轮询 localStorage 抓 musicBuddyHeaderToken
+// 借鉴本机 magpie-dumate/src/desktop.mjs 的成熟模式（隔离 profile + 调试端口 + onCapture 回调）；
+// 差异：DuMate 抓 cookie，MusicBuddy 抓 localStorage token。
+import { spawn, execFileSync } from "node:child_process"
+import { existsSync, mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join, win32 } from "node:path"
+import { createServer } from "node:net"
+
+const WIN_EXES = [
+  "chrome.exe", "msedge.exe", "360ChromeX.exe", "360chrome.exe", "360se.exe",
+  "QQBrowser.exe", "Brave.exe", "vivaldi.exe", "opera.exe", "SogouExplorer.exe",
+  "2345Explorer.exe", "liebao.exe", "Maxthon.exe", "UCBrowser.exe", "Quark.exe",
+]
+const CHROMIUM = new Set(WIN_EXES.map((x) => x.toLowerCase()))
+
+export function registryAppPath(exe) {
+  if (process.platform !== "win32") return ""
+  for (const root of ["HKCU", "HKLM"]) {
+    for (const tail of [
+      `SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${exe}`,
+      `SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${exe}`,
+    ]) {
+      try {
+        const out = execFileSync("reg", ["query", `${root}\\${tail}`, "/ve"], { encoding: "utf8", timeout: 5000, windowsHide: true })
+        const line = out.split("\n").find((l) => /REG_SZ/i.test(l))
+        const path = line?.split("REG_SZ")[1]?.trim()
+        if (path && existsSync(path)) return path
+      } catch {}
+    }
+  }
+  return ""
+}
+
+function regValue(key, value = "/ve") {
+  if (process.platform !== "win32") return ""
+  try {
+    const out = execFileSync("reg", value === "/ve" ? ["query", key, "/ve"] : ["query", key, "/v", value],
+      { encoding: "utf8", timeout: 5000, windowsHide: true })
+    const line = out.split("\n").find((l) => /REG_SZ/i.test(l))
+    return line?.split("REG_SZ")[1]?.trim() ?? ""
+  } catch { return "" }
+}
+
+function exeFromCommand(cmd) {
+  const s = String(cmd ?? "")
+  const q = s.match(/"([^"]+\.exe)"/i) || s.match(/([^\s"]+\.exe)/i)
+  return q ? q[1] : ""
+}
+
+export function findBrowser() {
+  const env = process.env
+  if (process.platform === "win32") {
+    // 系统默认浏览器
+    const progId = regValue("HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\UserChoice", "ProgId") ||
+      regValue("HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\http\\UserChoice", "ProgId")
+    if (progId) {
+      for (const root of ["HKCR", "HKLM\\SOFTWARE\\Classes", "HKCU\\Software\\Classes"]) {
+        const exe = exeFromCommand(regValue(`${root}\\${progId}\\shell\\open\\command`))
+        if (exe && existsSync(exe) && CHROMIUM.has(exe.split(/[\\/]/).pop().toLowerCase())) return { name: `默认浏览器(${progId})`, path: exe }
+      }
+    }
+    const list = []
+    const pf = env.PROGRAMFILES || "", pf86 = env["PROGRAMFILES(X86)"] || env["ProgramFiles(x86)"] || ""
+    const local = env.LOCALAPPDATA || ""
+    for (const exe of WIN_EXES) {
+      const p = registryAppPath(exe)
+      if (p) list.push(p)
+    }
+    for (const p of [
+      win32.join(pf, "Google", "Chrome", "Application", "chrome.exe"),
+      win32.join(pf86, "Google", "Chrome", "Application", "chrome.exe"),
+      win32.join(local, "Google", "Chrome", "Application", "chrome.exe"),
+      win32.join(local, "Chromium", "Application", "chrome.exe"),
+      win32.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
+      win32.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+      win32.join(local, "Microsoft", "Edge", "Application", "msedge.exe"),
+      win32.join(local, "Tencent", "QQBrowser", "Application", "QQBrowser.exe"),
+      win32.join(local, "360ChromeX", "Chrome", "Application", "360ChromeX.exe"),
+    ]) if (existsSync(p)) list.push(p)
+    const path = list.find((p) => existsSync(p))
+    return path ? { name: path.split(/[\\/]/).pop(), path } : null
+  }
+  for (const p of ["/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser",
+    `${env.HOME}/.config/google-chrome/chrome`, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]) {
+    if (existsSync(p)) return { name: p, path: p }
+  }
+  return null
+}
+
+async function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = createServer()
+    srv.unref()
+    srv.on("error", reject)
+    srv.listen(0, "127.0.0.1", () => {
+      const port = srv.address().port
+      srv.close(() => resolve(port))
+    })
+  })
+}
+
+function cdpSend(ws, id, method, params = {}) {
+  return new Promise((resolve, reject) => {
+    const onMessage = (event) => {
+      let msg
+      try { msg = JSON.parse(String(event.data)) } catch { return }
+      if (msg.id !== id) return
+      ws.removeEventListener("message", onMessage)
+      if (msg.error) reject(new Error(msg.error.message || "CDP error"))
+      else resolve(msg.result)
+    }
+    ws.addEventListener("message", onMessage)
+    ws.send(JSON.stringify({ id, method, params }))
+  })
+}
+
+async function cdpOpen(wsUrl) {
+  const ws = new WebSocket(wsUrl)
+  await new Promise((resolve, reject) => {
+    ws.addEventListener("open", resolve, { once: true })
+    ws.addEventListener("error", () => reject(new Error("CDP WebSocket 连不上")), { once: true })
+  })
+  return ws
+}
+
+/** CDP Runtime.evaluate 读 localStorage token（必须在 musicbuddy.cn 域下执行） */
+export async function cdpToken(pageWsUrl) {
+  const ws = await cdpOpen(pageWsUrl)
+  try {
+    const expr = `(() => {
+      try {
+        const t = localStorage.getItem('musicBuddyHeaderToken')
+          || localStorage.getItem('tme-header-token')
+          || '';
+        return { token: String(t || ''), href: location.href };
+      } catch (e) { return { token: '', href: location.href, error: String(e) } }
+    })()`
+    const r = await cdpSend(ws, 1, "Runtime.evaluate", { expression: expr, returnByValue: true })
+    const v = r?.result?.value ?? {}
+    return { token: String(v.token ?? "").trim(), href: String(v.href ?? "") }
+  } finally {
+    try { ws.close() } catch {}
+  }
+}
+
+async function cdpBanner(wsUrl, text, tone = "info") {
+  try {
+    const ws = await cdpOpen(wsUrl)
+    const payload = JSON.stringify({ text: String(text ?? ""), tone })
+    const expr = `(() => {
+      const P = ${payload}; const ID = '__mb_login_banner__';
+      let el = document.getElementById(ID);
+      if (!el) { el = document.createElement('div'); el.id = ID;
+        el.style.cssText = ['position:fixed','left:0','right:0','top:0','z-index:2147483647',
+          'padding:10px 14px','font:14px/1.5 system-ui,sans-serif','color:#fff',
+          'box-shadow:0 2px 10px rgba(0,0,0,.25)','white-space:pre-wrap'].join(';');
+        document.documentElement.appendChild(el); }
+      el.style.background = P.tone === 'ok' ? '#0a7d33' : P.tone === 'info' ? '#1b5fbf' : '#b3261e';
+      el.textContent = P.text; return true;
+    })()`
+    await cdpSend(ws, 2, "Runtime.evaluate", { expression: expr, returnByValue: true })
+    ws.close()
+  } catch {}
+}
+
+/**
+ * 打开一次性 Chromium profile 登录 musicbuddy.cn，轮询 localStorage token，
+ * 拿到后交 onCapture({token, href}) 验证+落盘；onCapture 返回 {done:true,result} 时关闭窗口。
+ */
+export async function browserTokenLogin({ url, timeoutMs = 5 * 60_000, signal, browser, onCapture }) {
+  const found = browser ?? findBrowser()
+  if (!found?.path) throw new Error("没有可用的 Chromium 浏览器（Chrome / Edge / QQ / 360 都没找到）")
+  const profile = mkdtempSync(join(tmpdir(), "musicbuddy-login-"))
+  const port = await freePort()
+  const child = spawn(found.path, [
+    `--remote-debugging-port=${port}`,
+    `--user-data-dir=${profile}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-extensions",
+    "--disable-background-networking",
+    "--disable-sync",
+    "--no-service-autorun",
+    url,
+  ], { stdio: "ignore", windowsHide: false })
+
+  const cleanup = () => {
+    try { child.kill() } catch {}
+    try { rmSync(profile, { recursive: true, force: true }) } catch {}
+  }
+  const deadline = Date.now() + timeoutMs
+  try {
+    let pageWs = ""
+    while (Date.now() < deadline) {
+      if (signal?.aborted) throw new Error("登录已取消")
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1000) })
+        if (res.ok) {
+          const pages = await res.json()
+          pageWs = pages.find((p) => p.type === "page" && p.webSocketDebuggerUrl)?.webSocketDebuggerUrl ?? ""
+          if (pageWs) break
+        }
+      } catch {}
+      await new Promise((r) => setTimeout(r, 300))
+    }
+    if (!pageWs) throw new Error("受控浏览器没有打开调试端口（浏览器可能吞掉了 --remote-debugging-port）")
+
+    await cdpBanner(pageWs, "正在等待你在 MusicBuddy 登录…登录成功会自动导入并关闭本窗口。", "info")
+    let lastError = ""
+    while (Date.now() < deadline) {
+      if (signal?.aborted) throw new Error("登录已取消")
+      const { token, href } = await cdpToken(pageWs).catch((e) => ({ token: "", href: "", err: e }))
+      if (token) {
+        await cdpBanner(pageWs, "已捕获登录态，正在验证并导入…", "info")
+        const r = await onCapture?.({ token, href })
+        if (r?.done) {
+          await cdpBanner(pageWs, "导入成功，窗口即将自动关闭。", "ok")
+          return { result: r.result }
+        }
+        lastError = String(r?.error ?? "导入失败")
+        await cdpBanner(pageWs, `导入还没成功：${lastError}\n可以在本窗口换号或重新登录再试，窗口会保留。`, "error")
+      }
+      await new Promise((r) => setTimeout(r, 1500))
+    }
+    throw new Error(lastError ? `登录未完成：${lastError}` : "登录超时：没有在 localStorage 找到 musicBuddyHeaderToken")
+  } finally {
+    cleanup()
+  }
+}
+
+export const _internal = { findBrowser, freePort, cdpToken, cdpBanner }

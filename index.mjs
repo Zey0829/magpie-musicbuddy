@@ -19,6 +19,7 @@ import {
 import {
   loadModels, createSession, openaiToAgui, translateAguiStream, translateAguiJson, uuid,
 } from "./src/agui.mjs"
+import { browserTokenLogin } from "./src/browser-login.mjs"
 
 const snapshotModels = () => ({ ...STATIC_MODELS })
 const CODES = {
@@ -183,6 +184,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
 
       options: [
         { key: "timeoutMs", label: "请求超时（毫秒）", description: "AG-UI 生成较慢，默认 180000。", default: 180_000 },
+        { key: "loginTimeoutMs", label: "浏览器登录等待（毫秒）", description: "等待你完成登录的最长时间，默认 300000（5 分钟）。", default: 300_000 },
       ],
 
       methods: [
@@ -192,21 +194,31 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
           async authorize() {
             return {
               url: LOGIN_URL,
-              instructions: "在打开的页面用微信/QQ/手机号登录 MusicBuddy；登录后从 localStorage 读取 musicBuddyHeaderToken。",
+              instructions: "会打开一个隔离的临时浏览器窗口（不碰日常浏览器数据）；在其中用微信/QQ/手机号登录 MusicBuddy。登录成功后自动从 localStorage 读取 musicBuddyHeaderToken 并导入，窗口随即关闭。",
               method: "auto",
               opened: true,
-              async callback(code, { signal } = {}) {
-                // 优先用宿主注入的 token（浏览器登录态抓取由宿主/配套脚本完成），其次走粘贴码
-                let token = String(code ?? "").trim()
-                if (!token) return { type: "failed", error: "未捕获到 token，请用「粘贴访问令牌」方式" }
-                token = token.replace(/^Bearer\s+/i, "")
-                const v = await verifyToken(token)
-                if (!v.ok) return { type: "failed", error: `令牌不可用：${v.reason}` }
-                const creds = v.creds
-                const record = successOf(creds)
-                await persist(record)
-                await writeBackup(creds)
-                return record
+              async callback(_code, { signal } = {}) {
+                try {
+                  // 真正启动隔离 Chromium + CDP 轮询 localStorage（dumate 同款成熟模式）
+                  const { result } = await browserTokenLogin({
+                    url: LOGIN_URL,
+                    signal,
+                    timeoutMs: option("loginTimeoutMs", 5 * 60_000),
+                    onCapture: async ({ token, href }) => {
+                      const v = await verifyToken(token)
+                      if (!v.ok) return { done: false, error: `令牌不可用：${v.reason}` }
+                      const creds = { ...v.creds, source: "browser" }
+                      const record = successOf(creds)
+                      // 先落自持备份，再返回成功对象让宿主写 plugin-auth.json（双保险）
+                      await writeBackup(creds)
+                      await persist(record)
+                      return { done: true, result: record }
+                    },
+                  })
+                  return result
+                } catch (e) {
+                  return { type: "failed", error: `浏览器登录失败：${e?.message ?? e}` }
+                }
               },
             }
           },

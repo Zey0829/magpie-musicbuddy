@@ -4,6 +4,7 @@ import assert from "node:assert/strict"
 import { credsOf, recordOf, successOf, mbHeaders, parseMb } from "./src/credential.mjs"
 import { openaiToAgui, parseAguiSSE, translateAguiStream, translateAguiJson, loadModels } from "./src/agui.mjs"
 import { MusicBuddyPlugin, _internal } from "./index.mjs"
+import { findBrowser, cdpToken } from "./src/browser-login.mjs"
 
 // ─── 凭据 ───────────────────────────────────────────────────────────────────
 test("credsOf: token: 前缀", () => {
@@ -116,6 +117,12 @@ test("工厂: 钩子齐全", async () => {
   assert.equal(p.auth.methods.length, 3)
   assert.ok(p.auth.loader)
   assert.ok(p.auth.usage)
+})
+test("浏览器登录: 本机能找到 Chromium", () => {
+  const b = findBrowser()
+  assert.ok(b?.path, "findBrowser 应返回一个浏览器路径")
+  assert.ok(/chrome|msedge|qqbrowser|360|brave|vivaldi|opera|sogou|quark/i.test(b.name + b.path),
+    `找到的应是 Chromium 内核浏览器，实际 ${b.name}`)
 })
 test("config: 声明 provider 与模型", async () => {
   const p = await MusicBuddyPlugin({})
