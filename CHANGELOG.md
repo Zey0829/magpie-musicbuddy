@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.5
+
+### Added
+- **自动签到：插件代领每日登录积分，无需验证码/App**。逆向官网 JS 发现 App/网页每次启动
+  都会 `POST /openapi/musicbuddy/api/session/bootstrap`，服务端据此记一次登录并发当日
+  `DAILY_LOGIN` 积分。插件持有有效 token，checkin 现在：先查今日流水（幂等，已签跳过），
+  未签则调 bootstrap 触发发放，再查流水实证到账才回 `done` + credit；仍未到账如实回
+  `captcha`，不虚报。
+  - 实测 2026-12-09（账号 5491001）：调前今日无入账、余额 9886；调 bootstrap 后新增
+    「每日登录MusicBuddy赠送 +1000」@00:50:23，余额 10886。
+  - +3 单测（bootstrap→到账→done / 已签幂等不重复调 / bootstrap 登录失效→inactive），
+    共 67/67 通过。
+
 ## 0.1.4
 
 整合发布：把 PR #2（Zey0829，原标 0.2.0）的契约合规与正确性修复并入 0.1.3 主线，

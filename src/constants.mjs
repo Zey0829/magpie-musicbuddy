@@ -23,6 +23,10 @@ export const P_CHAT = "/api/agui/chat"
 export const P_RUN_STREAM = "/api/agui/run-stream"
 export const P_TOOL_CALL = "/api/agui/tool-call"
 export const P_SESSIONS = "/api/agui/sessions"
+// 会话引导：App/网页每次启动都 POST 它，服务端据此记一次登录并发当日 DAILY_LOGIN 积分。
+// 实测 2026-12-09：带有效 token 调一次，当日流水新增「每日登录MusicBuddy赠送 +1000」，
+// 余额 9886→10886。插件自动签到就靠它，不需要验证码/App。
+export const P_SESSION_BOOTSTRAP = "/api/session/bootstrap"
 
 // 积分/账号端点
 export const P_POINTS_CURRENT = "/api/points/current"

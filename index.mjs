@@ -15,6 +15,7 @@ import {
   PROVIDER, PROVIDER_NAME, API_BASE, ICON, CLIENT_VERSION,
   staticModels, DEFAULT_MODEL,
   P_POINTS_CURRENT, P_POINTS_CONSUMPTIONS, P_CHAT, LOGIN_URL, INVITE_URL,
+  P_SESSION_BOOTSTRAP,
 } from "./src/constants.mjs"
 import {
   credsOf, recordOf, successOf, mbHeaders,
@@ -683,9 +684,19 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
       },
 
       /**
-       * 签到。MusicBuddy 没有独立的签到端点 —— 每日积分由服务端在登录成功后自动发放
-       * （/api/points/reward-rules 实测：FIRST_LOGIN 10000 分/30 天，DAILY_LOGIN 1000 分/1 天）。
-       * 没有可按的按钮，如实回 inactive：回 claimed 是编，回 failed 是谎报故障。
+       * 签到（自动领每日登录积分）。
+       *
+       * 逆向结论（2026-12-09 实测）：MusicBuddy 官网/App 每次启动都 POST
+       * `/openapi/musicbuddy/api/session/bootstrap`，服务端据此记一次登录并发当日
+       * DAILY_LOGIN 积分（+1000）。网页没有「领取」按钮，验证码只出现在网页登录风控里；
+       * 插件持有有效 token，直接调 bootstrap 即可代领，无需 App/验证码。
+       *
+       * 实测 before/after（同一账号 5491001）：
+       *   调前：今日流水无「每日登录」入账，余额 9886
+       *   调后：新增「每日登录MusicBuddy赠送 +1000」@2026-12-09 00:50:23，余额 10886
+       *
+       * 流程：先查流水（幂等，今天已签就不重复调）→ 无入账则调 bootstrap → 再查流水确认。
+       * 铁律：只认流水实证，bootstrap 成功≠积分到账；仍无入账如实回 captcha，绝不虚报。
        */
       async checkin(getAuth, _provider, opts = {}) {
         const signal = opts?.signal
@@ -696,43 +707,63 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
         if (!creds.token) return { outcome: "inactive", message: "未登录 MusicBuddy" }
         if (!creds.accountId) return { outcome: "failed", message: "缺少 X-Account-Id（账号 ID），请重新登录以补全" }
 
-        // MusicBuddy 没有手动签到接口：每日积分在**打开官网登录**时由服务端发放。
-        // 所以这里不谎报 claimed/done —— 去消费流水里核实今天到底有没有真实的入账。
-        try {
-          const today = new Intl.DateTimeFormat("en-CA", {
-            timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
-          }).format(new Date())   // YYYY-MM-DD（magpie 的 checkin 也按北京时间一天一次）
+        const today = new Intl.DateTimeFormat("en-CA", {
+          timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
+        }).format(new Date())   // YYYY-MM-DD（magpie 的 checkin 也按北京时间一天一次）
+        const sig = () => signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000)
 
+        // 查今日「每日登录」入账：GRANT + 正分 + title 含「每日登录」+ 北京时间今天
+        const queryToday = async () => {
           const res = await fetch(`${API_BASE}${P_POINTS_CONSUMPTIONS}?page=1&pageSize=100`, {
-            headers: mbHeaders(creds.token, creds.accountId),
-            signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
+            headers: mbHeaders(creds.token, creds.accountId), signal: sig(),
           })
           const { doc, ok, expired, missingAccount } = await parseMb(res)
-          if (missingAccount) return { outcome: "failed", message: "缺少 X-Account-Id（账号 ID），请重新登录以补全" }
-          if (expired) return { outcome: "inactive", message: "登录已失效，请重新登录" }
-          if (!ok) return { outcome: "failed", message: "读取积分流水失败" }
-
+          if (missingAccount) return { error: "missingAccount" }
+          if (expired) return { error: "expired" }
+          if (!ok) return { error: "queryFailed" }
           const items = doc?.data?.items ?? []
-          // 今天的「每日登录」入账：GRANT + 正分 + title 含「每日登录」+ 北京时间今天
           const daily = items.find((x) => {
             if (x?.entryType !== "GRANT" || !(Number(x?.pointDelta) > 0)) return false
             if (!/每日登录/.test(String(x?.title ?? ""))) return false
             return String(x?.occurredTime ?? x?.businessDate ?? "").startsWith(today)
           })
-          if (daily) {
-            return {
-              outcome: "done",
-              credit: Number(daily.pointDelta) || 0,
-              message: `今日每日登录奖励 ${daily.pointDelta} 积分已到账（MusicBuddy 登录即发，无手动签到）。`,
-            }
+          return daily ? { credit: Number(daily.pointDelta) || 0 } : {}
+        }
+
+        try {
+          // ① 今天已签 → 直接报到账，不重复触发 bootstrap（幂等且省一次写请求）
+          const before = await queryToday()
+          if (before.error === "missingAccount") return { outcome: "failed", message: "缺少 X-Account-Id（账号 ID），请重新登录以补全" }
+          if (before.error === "expired") return { outcome: "inactive", message: "登录已失效，请重新登录" }
+          if (before.error === "queryFailed") return { outcome: "failed", message: "读取积分流水失败" }
+          if (before.credit) {
+            return { outcome: "done", credit: before.credit,
+              message: `今日每日登录奖励 ${before.credit} 积分已到账。` }
           }
-          // 今天没有入账：不谎报。captcha 让宿主提示用户去官网登录一次，插件代领不了。
-          return {
-            outcome: "captcha",
-            message: "今日每日登录积分尚未到账：MusicBuddy 无手动签到接口，需打开官网登录一次才会自动发放。",
+
+          // ② 今天没签 → 调 bootstrap 触发服务端记一次登录并发放当日积分
+          const boot = await fetch(`${API_BASE}${P_SESSION_BOOTSTRAP}`, {
+            method: "POST", body: "{}", headers: mbHeaders(creds.token, creds.accountId), signal: sig(),
+          })
+          const b = await parseMb(boot)
+          if (b.expired) return { outcome: "inactive", message: "登录已失效，请重新登录" }
+          if (b.missingAccount) return { outcome: "failed", message: "缺少 X-Account-Id（账号 ID），请重新登录以补全" }
+          if (!b.ok) return { outcome: "failed", message: `触发登录奖励失败：${b.message?.slice(0, 120) ?? "上游拒绝"}` }
+
+          // ③ bootstrap 成功 ≠ 一定到账：再查流水实证，仍无则如实回 captcha
+          await new Promise((r) => setTimeout(r, 500))
+          const after = await queryToday()
+          if (after.error === "expired") return { outcome: "inactive", message: "登录已失效，请重新登录" }
+          if (after.error === "queryFailed") return { outcome: "failed", message: "复核积分流水失败" }
+          if (after.credit) {
+            return { outcome: "done", credit: after.credit,
+              message: `已自动签到：每日登录奖励 ${after.credit} 积分到账。` }
           }
+          return { outcome: "captcha",
+            message: "已触发登录，但今日每日登录积分仍未到账（可能已被领取或活动暂不可用），插件不虚报到账。" }
         } catch (e) {
-          return { outcome: "failed", message: `检查签到失败：${e?.message ?? e}` }
+          if (e?.name === "AbortError") return { outcome: "failed", message: "签到被取消" }
+          return { outcome: "failed", message: `自动签到失败：${e?.message ?? e}` }
         }
       },
     },

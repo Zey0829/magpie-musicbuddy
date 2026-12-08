@@ -321,13 +321,101 @@ test("契约: checkin 核实真实入账，不谎报 claimed", async () => {
     globalThis.fetch = origFetch
   }
 
-  // ② 今天没有入账 ⇒ captcha（提示用户去官网登录一次），绝不谎报 claimed
-  globalThis.fetch = async () => new Response(JSON.stringify({ code: "0", data: { items: [] } }),
-    { status: 200, headers: { "content-type": "application/json" } })
+  // ② 今天没有入账 + bootstrap 后仍无入账 ⇒ captcha，绝不谎报 claimed
+  //    并断言：确实调用了 bootstrap（URL 含 /api/session/bootstrap，POST）
+  const calls = []
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), method: init?.method ?? "GET" })
+    return new Response(JSON.stringify({ code: "0", data: { items: [] } }),
+      { status: 200, headers: { "content-type": "application/json" } })
+  }
   try {
     const r = await p.auth.checkin(auth)
     assert.equal(r.outcome, "captcha")
-    assert.match(r.message, /官网登录/)
+    assert.match(r.message, /未到账|仍未到账/)
+    assert.ok(calls.some((c) => /\/api\/session\/bootstrap$/.test(c.url) && c.method === "POST"),
+      "今天没入账时必须 POST /api/session/bootstrap 触发登录奖励")
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test("自动签到: 今天无入账 → POST bootstrap → 入账到账 → done + credit", async () => {
+  const p = await MusicBuddyPlugin({})
+  const origFetch = globalThis.fetch
+  const auth = async () => ({ access: "token:t", metadata: { token: "t", uid: "u", accountId: "42" } })
+  const todayCN = () => new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(new Date())
+  const stamp = `${todayCN()} 10:00:00`
+  const calls = []
+  let consumed = 0
+  globalThis.fetch = async (url, init) => {
+    const u = String(url)
+    calls.push({ url: u, method: init?.method ?? "GET" })
+    if (/\/api\/session\/bootstrap$/.test(u)) {
+      consumed = 1   // 模拟服务端在 bootstrap 时发放当日积分
+      return new Response(JSON.stringify({ code: "0", message: "success", data: null }),
+        { status: 200, headers: { "content-type": "application/json" } })
+    }
+    if (/\/api\/points\/consumptions/.test(u)) {
+      const items = consumed ? [{ title: "每日登录MusicBuddy赠送", entryType: "GRANT", pointDelta: 1000, occurredTime: stamp }] : []
+      return new Response(JSON.stringify({ code: "0", data: { items } }),
+        { status: 200, headers: { "content-type": "application/json" } })
+    }
+    return new Response(JSON.stringify({ code: "0", data: {} }), { status: 200 })
+  }
+  try {
+    const r = await p.auth.checkin(auth)
+    assert.equal(r.outcome, "done")
+    assert.equal(r.credit, 1000)
+    assert.match(r.message, /自动签到/)
+    const boot = calls.filter((c) => /\/api\/session\/bootstrap$/.test(c.url))
+    assert.equal(boot.length, 1, "bootstrap 只应调用一次")
+    assert.equal(boot[0].method, "POST")
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test("自动签到: 今天已入账 → 直接 done，不调 bootstrap（幂等）", async () => {
+  const p = await MusicBuddyPlugin({})
+  const origFetch = globalThis.fetch
+  const auth = async () => ({ access: "token:t", metadata: { token: "t", uid: "u", accountId: "42" } })
+  const stamp = `${new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date())} 08:00:00`
+  const calls = []
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), method: init?.method ?? "GET" })
+    return new Response(JSON.stringify({ code: "0", data: { items: [
+      { title: "每日登录MusicBuddy赠送", entryType: "GRANT", pointDelta: 1000, occurredTime: stamp },
+    ] } }), { status: 200, headers: { "content-type": "application/json" } })
+  }
+  try {
+    const r = await p.auth.checkin(auth)
+    assert.equal(r.outcome, "done")
+    assert.equal(r.credit, 1000)
+    assert.equal(calls.filter((c) => /bootstrap/.test(c.url)).length, 0, "今天已签不应重复触发 bootstrap")
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test("自动签到: bootstrap 回登录失效(090001) → inactive，不虚报", async () => {
+  const p = await MusicBuddyPlugin({})
+  const origFetch = globalThis.fetch
+  const auth = async () => ({ access: "token:t", metadata: { token: "t", uid: "u", accountId: "42" } })
+  globalThis.fetch = async (url, init) => {
+    if (/\/api\/session\/bootstrap$/.test(String(url))) {
+      return new Response(JSON.stringify({ code: "090001", message: "登录失效", success: false }),
+        { status: 200, headers: { "content-type": "application/json" } })
+    }
+    return new Response(JSON.stringify({ code: "0", data: { items: [] } }),
+      { status: 200, headers: { "content-type": "application/json" } })
+  }
+  try {
+    const r = await p.auth.checkin(auth)
+    assert.equal(r.outcome, "inactive")
+    assert.match(r.message, /失效|重新登录/)
   } finally {
     globalThis.fetch = origFetch
   }
