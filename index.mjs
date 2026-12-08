@@ -9,7 +9,7 @@
 import { createHash } from "node:crypto"
 import {
   PROVIDER, PROVIDER_NAME, ORIGIN, API_BASE, CLIENT_VERSION, ICON,
-  STATIC_MODELS, SESSION_TTL_MS, DEFAULT_MAX_TOKENS,
+  STATIC_MODELS, SESSION_TTL_MS, DEFAULT_MAX_TOKENS, DEFAULT_MODEL,
   P_POINTS_CURRENT, P_POINTS_RULES, P_REFERRAL_OVERVIEW, P_CHAT, LOGIN_URL,
 } from "./src/constants.mjs"
 import {
@@ -62,11 +62,11 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
   }
 
   // ── 会话 threadId 复用 ────────────────────────────────────────────────────
-  async function threadFor(token, sessionID, fetchImpl) {
+  async function threadFor(token, accountId, sessionID, fetchImpl) {
     const key = `${token.slice(0, 12)}:${sessionID || "default"}`
     if (threadCache.has(key)) return threadCache.get(key)
     const state = { agent_id: "musicbuddy", client_protocol_version: CLIENT_VERSION }
-    const id = await createSession(token, state, fetchImpl)
+    const id = await createSession(token, state, accountId, fetchImpl)
     threadCache.set(key, id)
     return id
   }
@@ -85,13 +85,13 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
     }
     if (!parsed || typeof parsed !== "object") return errorResponse("请求体为空", 400, CODES.invalidRequest)
 
-    const model = String(parsed.model ?? "musicbuddy-auto")
+    const model = String(parsed.model ?? DEFAULT_MODEL)
     const wantStream = parsed.stream === true
 
     // 创建/复用 AG-UI 会话
     let threadId
     try {
-      threadId = await threadFor(creds.token, sessionID, fetch)
+      threadId = await threadFor(creds.token, creds.accountId, sessionID, fetch)
     } catch (e) {
       if (e?.signIn === "expired") return errorResponse(e.message, 401, CODES.signInRequired, { signIn: "expired" })
       // 会话创建失败：让本轮不带 threadId 重试一次（上游可能自动建）
@@ -103,7 +103,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
     try {
       upstream = await fetch(`${API_BASE}${P_CHAT}`, {
         method: "POST",
-        headers: mbHeaders(creds.token),
+        headers: mbHeaders(creds.token, creds.accountId),
         body: JSON.stringify(aguiBody),
         signal: AbortSignal.timeout(numOption("timeoutMs", 180_000)),
         redirect: "error",
@@ -171,7 +171,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
         const creds = credsOf(auth)
         if (!creds.token) return snapshotModels()
         try {
-          const models = await loadModels(creds.token)
+          const models = await loadModels(creds.token, creds.accountId)
           return Object.keys(models).length ? models : snapshotModels()
         } catch (e) {
           if (e?.signIn === "expired") throw Object.assign(new Error(e.message), { signIn: "expired" })
@@ -209,8 +209,10 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
                     url: LOGIN_URL,
                     signal,
                     timeoutMs: numOption("loginTimeoutMs", 5 * 60_000),
-                    onCapture: async ({ token, href }) => {
-                      const v = await verifyToken(token)
+                    onCapture: async ({ token, accountId, href }) => {
+                      // AG-UI 全靠 X-Account-Id，没有它就等于没登录；等前端把 :account 写进来再继续
+                      if (!accountId) return { done: false, error: "还没读到账号 ID（musicBuddyHeaderToken:account），请在窗口里点一下进入主页" }
+                      const v = await verifyToken(token, accountId)
                       if (!v.ok) return { done: false, error: `令牌不可用：${v.reason}` }
                       const creds = { ...v.creds, source: "browser" }
                       const record = successOf(creds)
@@ -231,7 +233,10 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
         {
           type: "oauth",
           label: "粘贴访问令牌（tme-header-token）",
-          prompts: [{ type: "text", key: "token", message: "访问令牌", placeholder: "登录后 F12 → Application → Local Storage → musicBuddyHeaderToken 的值" }],
+          prompts: [
+            { type: "text", key: "token", message: "访问令牌", placeholder: "登录后 F12 → Application → Local Storage → musicBuddyHeaderToken 的值" },
+            { type: "text", key: "accountId", message: "账号 ID（X-Account-Id）", placeholder: "同处 musicBuddyHeaderToken:account 里 JSON 的 accountId 数字，缺了它 AG-UI 一律 401" },
+          ],
           async authorize(inputs) {
             return {
               url: "",
@@ -241,7 +246,8 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
               async callback(code) {
                 const token = String(code ?? inputs?.token ?? "").replace(/^Bearer\s+/i, "").trim()
                 if (!token) return { type: "failed", error: "没有拿到令牌" }
-                const v = await verifyToken(token)
+                const accountId = String(inputs?.accountId ?? "").replace(/\D/g, "")
+                const v = await verifyToken(token, accountId)
                 if (!v.ok) return { type: "failed", error: `令牌不可用：${v.reason}` }
                 const creds = v.creds
                 const record = successOf(creds)
@@ -289,23 +295,24 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
         if (!creds.token) return { error: "未登录", windows: [], signIn: "expired" }
         try {
           const res = await fetch(`${API_BASE}${P_POINTS_CURRENT}`, {
-            headers: mbHeaders(creds.token), signal: AbortSignal.timeout(10_000),
+            headers: mbHeaders(creds.token, creds.accountId), signal: AbortSignal.timeout(10_000),
           })
           const { doc, ok, expired, code } = await parseMb(res)
           if (expired) return { error: `登录失效（code ${code}）`, windows: [], signIn: "expired" }
           if (!ok) return { error: `额度读取失败（code ${code}）`, windows: [], signIn: "kept" }
-          // 响应形状待登录态抓包确认：常见 availablePoints / balance / total
-          const points = doc?.data?.availablePoints ?? doc?.data?.balance ?? doc?.availablePoints ?? doc?.data?.points ?? 0
-          const total = Number(doc?.data?.total ?? doc?.data?.totalPoints ?? 0)
-          const avail = Number(points ?? 0)
+          // 响应形状实测（2026-12-08）：data.{availablePoints,frozenPoints,totalPoints}
+          const data = doc?.data ?? {}
+          const avail = Number(data.availablePoints ?? data.balance ?? data.points ?? 0)
+          const frozen = Number(data.frozenPoints ?? 0)
+          const total = Number(data.totalPoints ?? data.total ?? (avail + frozen))
           return {
-            plan: String(doc?.data?.currentPlanName ?? doc?.data?.plan ?? "MusicBuddy"),
+            plan: String(data.currentPlanName ?? data.plan ?? "MusicBuddy 积分"),
             user: creds.uid,
             balance: `${avail} 积分`,
             windows: [{
               name: "积分余额",
               used: total > 0 ? Math.round(((total - avail) / total) * 10000) / 100 : 0,
-              display: total > 0 ? `剩余 ${avail} / ${total} 积分` : `剩余 ${avail} 积分`,
+              display: frozen > 0 ? `剩余 ${avail} / ${total} 积分（冻结 ${frozen}）` : `剩余 ${avail} / ${total} 积分`,
               unit: "积分",
               amount: avail,
               limit: total || undefined,

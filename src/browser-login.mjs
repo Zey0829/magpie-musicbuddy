@@ -150,12 +150,20 @@ export async function cdpToken(pageWsUrl) {
         const t = localStorage.getItem('musicBuddyHeaderToken')
           || localStorage.getItem('tme-header-token')
           || '';
-        return { token: String(t || ''), href: location.href };
-      } catch (e) { return { token: '', href: location.href, error: String(e) } }
+        let accountId = '';
+        try {
+          const raw = localStorage.getItem('musicBuddyHeaderToken:account');
+          if (raw) {
+            const o = JSON.parse(raw);
+            if (o && Number.isSafeInteger(o.accountId) && o.accountId > 0 && (!o.token || o.token === t)) accountId = String(o.accountId);
+          }
+        } catch (e) {}
+        return { token: String(t || ''), accountId, href: location.href };
+      } catch (e) { return { token: '', accountId: '', href: location.href, error: String(e) } }
     })()`
     const r = await cdpSend(ws, 1, "Runtime.evaluate", { expression: expr, returnByValue: true })
     const v = r?.result?.value ?? {}
-    return { token: String(v.token ?? "").trim(), href: String(v.href ?? "") }
+    return { token: String(v.token ?? "").trim(), accountId: String(v.accountId ?? "").trim(), href: String(v.href ?? "") }
   } finally {
     try { ws.close() } catch {}
   }
@@ -233,10 +241,10 @@ export async function browserTokenLogin({ url, timeoutMs, signal, browser, onCap
     let lastError = ""
     while (Date.now() < deadline) {
       if (signal?.aborted) throw new Error("登录已取消")
-      const { token, href } = await cdpToken(pageWs).catch((e) => ({ token: "", href: "", err: e }))
+      const { token, accountId, href } = await cdpToken(pageWs).catch((e) => ({ token: "", accountId: "", href: "", err: e }))
       if (token) {
         await cdpBanner(pageWs, "已捕获登录态，正在验证并导入…", "info")
-        const r = await onCapture?.({ token, href })
+        const r = await onCapture?.({ token, accountId, href })
         if (r?.done) {
           await cdpBanner(pageWs, "导入成功，窗口即将自动关闭。", "ok")
           return { result: r.result }

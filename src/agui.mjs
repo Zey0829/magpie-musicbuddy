@@ -4,6 +4,7 @@ import { randomUUID, createHash } from "node:crypto"
 import {
   PROVIDER, API_BASE, AGUI_BASE, CLIENT_VERSION,
   P_MODELS, P_SESSION_CREATE, P_CHAT, P_RUN_STREAM,
+  CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, DEFAULT_MODEL,
 } from "./constants.mjs"
 import { mbHeaders, parseMb } from "./credential.mjs"
 
@@ -12,9 +13,11 @@ const msgId = () => `message_${uuid()}`
 
 // ─── 模型目录 ────────────────────────────────────────────────────────────────
 /** GET /api/agui/models → magpie models 对象 */
-export async function loadModels(token, fetchImpl = fetch) {
+export async function loadModels(token, accountId = "", fetchImpl = fetch) {
+  // 兼容旧调用 loadModels(token, fetchImpl)
+  if (typeof accountId === "function") { fetchImpl = accountId; accountId = "" }
   const res = await fetchImpl(`${API_BASE}${P_MODELS}`, {
-    headers: mbHeaders(token),
+    headers: mbHeaders(token, accountId),
     signal: AbortSignal.timeout(15_000),
   })
   const { doc, ok, expired, code } = await parseMb(res)
@@ -25,15 +28,24 @@ export async function loadModels(token, fetchImpl = fetch) {
   }
   if (!ok || !Array.isArray(doc?.models)) throw new Error(`模型目录异常（code ${code}）`)
   const models = {}
+  // 同一个 id 会在 text / lyrics 两个类目下各出现一次（平台目录实测 15 条 / 10 个唯一 id），
+  // 单价相同但用途不同：名字里带上类目，避免在 magpie 里挑错。
+  const seenCategory = {}
   for (const m of doc.models) {
     if (!m?.id) continue
+    const cat = String(m.category ?? "")
+    seenCategory[m.id] = seenCategory[m.id] || []
+    if (cat && !seenCategory[m.id].includes(cat)) seenCategory[m.id].push(cat)
+    const cats = seenCategory[m.id]
+    const baseName = m.label || m.id
+    const ctx = Number(m.metrics?.contextWindow ?? m.metrics?.context ?? CONTEXT_WINDOW)
     models[m.id] = {
       id: m.id,
-      name: m.label || m.id,
-      context: Number(m.metrics?.contextWindow ?? m.metrics?.context ?? 128000),
-      maxTokens: Number(m.metrics?.maxOutput ?? 32768),
+      name: cats.length > 1 ? `${baseName} · ${cats.join("/")}` : baseName,
+      context: Number.isFinite(ctx) && ctx > 0 ? ctx : CONTEXT_WINDOW,
+      maxTokens: DEFAULT_MAX_TOKENS,
       // 附加展示字段（magpie 忽略未知字段）
-      category: m.category || "",
+      category: cat,
       availability: m.availability,
       costMultiplier: m.costMultiplier,
       description: m.description || m.description_detail || "",
@@ -44,11 +56,13 @@ export async function loadModels(token, fetchImpl = fetch) {
 
 // ─── 会话管理 ────────────────────────────────────────────────────────────────
 /** POST /api/agui/sessions/create → session.id（threadId） */
-export async function createSession(token, stateObj, fetchImpl = fetch) {
+export async function createSession(token, stateObj, accountId = "", fetchImpl = fetch) {
+  // 兼容旧调用 createSession(token, stateObj, fetchImpl)
+  if (typeof accountId === "function") { fetchImpl = accountId; accountId = "" }
   // 实测 2026-12-08：body 要裸 state 对象，不是 {state: "..."}（后者 400「state 必须是对象」）
   const res = await fetchImpl(`${API_BASE}${P_SESSION_CREATE}`, {
     method: "POST",
-    headers: mbHeaders(token),
+    headers: mbHeaders(token, accountId),
     body: JSON.stringify(stateObj ?? {}),
     signal: AbortSignal.timeout(20_000),
   })
@@ -84,17 +98,28 @@ export function openaiToAgui(body, threadId, modelId) {
   ).join("\n")
 
   const state = {
-    model_id: modelId || body?.model || "musicbuddy-auto",
+    model_id: modelId || body?.model || DEFAULT_MODEL,
     model_selection: {},   // category key 未确定，交给服务端按 model_id 决策（待登录态抓包补）
   }
   if (systemText) state.system_prompt = systemText
+
+  // OpenAI tools → AG-UI tools。上游实测忽略客户端工具（只跑它自己的 skill_load / websearch），
+  // 但协议层收这三个字段，留着不影响调用，等上游开放就直接受益。
+  const tools = (Array.isArray(body?.tools) ? body.tools : [])
+    .map((t) => {
+      const f = t?.type === "function" && t.function ? t.function : (t?.name ? t : null)
+      if (!f?.name) return null
+      const out = { name: String(f.name), description: String(f.description ?? ""), parameters: f.parameters ?? { type: "object", properties: {} } }
+      return out
+    })
+    .filter(Boolean)
 
   return {
     threadId,
     runId: uuid(),
     messages: aguiMessages,
     state,   // 实测 2026-12-08：必须是对象，stringify 后 chat 返回 400「state 必须是对象」
-    tools: [],
+    tools,
     context: [],
     forwardedProps: { clientRuntime: "magpie", clientCapabilities: [] },
   }
@@ -148,6 +173,8 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
     async start(controller) {
       let finished = false
       let sawContent = false
+      let usedInput = 0
+      const usageOf = () => (wantUsage ? { prompt_tokens: usedInput, completion_tokens: 0, total_tokens: usedInput } : null)
       try {
         for await (const ev of parseAguiSSE(upstream.body)) {
           const t = ev?.type
@@ -163,17 +190,22 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
             })))
             finished = true
             break
+          } else if (t === "CUSTOM") {
+            // 平台自报的账单与上下文用量（实测事件名）
+            const name = String(ev?.name ?? "")
+            if (name === "context_usage_updated") {
+              const n = Number(ev?.value?.usedInputTokens)
+              if (Number.isFinite(n) && n > 0) usedInput = n
+            }
           } else if (t === "RUN_FINISHED") {
-            const usage = wantUsage ? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } : null
-            controller.enqueue(enc.encode(sseFrame(chunk(id, model, {}, "stop", usage))))
+            controller.enqueue(enc.encode(sseFrame(chunk(id, model, {}, "stop", usageOf()))))
             finished = true
             break
           }
-          // CUSTOM / TOOL_CALL / ACTIVITY / STATE_* 等：magpie 侧无对应结构，忽略
+          // TOOL_CALL / ACTIVITY / STATE_* 等：上游工具在服务端执行，magpie 侧无对应结构，忽略
         }
         if (!finished) {
-          controller.enqueue(enc.encode(sseFrame(chunk(id, model, {}, "stop",
-            wantUsage ? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } : null))))
+          controller.enqueue(enc.encode(sseFrame(chunk(id, model, {}, "stop", usageOf()))))
         }
         controller.enqueue(enc.encode("data: [DONE]\n\n"))
       } catch (e) {

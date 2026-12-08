@@ -53,10 +53,16 @@ export const AUTHING_ORIGIN = "https://authing.tencentmusic.com"
 
 export const SESSION_TTL_MS = 30 * 24 * 60 * 60_000
 export const DEFAULT_MAX_TOKENS = 32768
+// 实测（context_usage_updated 事件）：平台上下文窗口 1,048,576 tokens
+export const CONTEXT_WINDOW = 1_048_576
+// 平台目录里 isDefault=true 的文本模型；也是未登录时的兜底默认
+export const DEFAULT_MODEL = "ds-v4.1-flash-official"
 
 // 静态兜底模型（未登录/在线拉取失败时展示，绝不把「读不到」写成「没有」）
 export const STATIC_MODELS = {
-  "musicbuddy-auto": { id: "musicbuddy-auto", name: "MusicBuddy 自动选择", context: 128000, maxTokens: 32768 },
+  [DEFAULT_MODEL]: { id: DEFAULT_MODEL, name: "DeepSeek V4.1 Flash", context: CONTEXT_WINDOW, maxTokens: DEFAULT_MAX_TOKENS },
+  "glm-5.3": { id: "glm-5.3", name: "GLM-5.3", context: CONTEXT_WINDOW, maxTokens: DEFAULT_MAX_TOKENS },
+  "tme-standard": { id: "tme-standard", name: "未音（音乐）", context: CONTEXT_WINDOW, maxTokens: DEFAULT_MAX_TOKENS },
 }
 
 export const ICON = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%236c5ce7'/%3E%3Ctext x='32' y='43' font-size='30' text-anchor='middle' fill='white' font-family='sans-serif'%3EM%3C/text%3E%3C/svg%3E"

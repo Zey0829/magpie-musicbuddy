@@ -162,5 +162,6 @@ test("config: 声明 provider 与模型", async () => {
   const cfg = { provider: {} }
   p.config(cfg)
   assert.ok(cfg.provider.musicbuddy)
-  assert.ok(cfg.provider.musicbuddy.models["musicbuddy-auto"])
+  // 平台目录里真实的默认文本模型（isDefault=true），不再是早期虚构的 musicbuddy-auto
+  assert.ok(cfg.provider.musicbuddy.models["ds-v4.1-flash-official"])
 })

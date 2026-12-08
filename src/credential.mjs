@@ -30,6 +30,7 @@ export function credsOf(auth) {
   return {
     token,
     uid,
+    accountId: String(meta.accountId ?? auth.mbAccountId ?? ""),
     displayName: String(meta.displayName ?? auth.accountId ?? auth.name ?? ""),
     phone: String(meta.phone ?? ""),
     source: String(meta.source ?? ""),
@@ -37,14 +38,14 @@ export function credsOf(auth) {
 }
 
 /** magpie 账号记录（顶层字段 + 精简 metadata） */
-export const recordOf = ({ token, uid, displayName = "", phone = "", source = "" }) => ({
+export const recordOf = ({ token, uid, accountId = "", displayName = "", phone = "", source = "" }) => ({
   type: "oauth",
   access: `token:${token}`,
   refresh: "",
   expires: Date.now() + SESSION_TTL_MS,   // 毫秒，绝不能写 1（陷阱 #76⑦）
   uid,
   accountId: displayName || uid,
-  metadata: { kind: "token", token, uid, displayName, phone, source },
+  metadata: { kind: "token", token, uid, accountId: String(accountId ?? ""), displayName, phone, source },
 })
 
 export function successOf(creds, extra = {}) {
@@ -66,7 +67,7 @@ export async function readBackup(uid) {
 }
 
 // ─── 公共请求头构造 ──────────────────────────────────────────────────────────
-export function mbHeaders(token, extra = {}) {
+export function mbHeaders(token, accountId = "", extra = {}) {
   const h = {
     "Content-Type": "application/json;charset=utf-8",
     Accept: "application/json, text/plain, */*",
@@ -80,6 +81,8 @@ export function mbHeaders(token, extra = {}) {
     h["tme-header-herf"] = `${ORIGIN}/app`
     h["tme-header-trace"] = randomUUID().replaceAll("-", "")
     h["tme-source-platform"] = "web"
+    // AG-UI / 积分接口强制要求：缺了它一律 401「请求头 X-Account-Id 必须为正整数」
+    if (accountId) h["X-Account-Id"] = String(accountId)
   }
   return { ...h, ...extra }
 }
@@ -96,11 +99,11 @@ export async function parseMb(res) {
 }
 
 /** 校验 token 是否可用：打 user/info 或 agui/models。 */
-export async function verifyToken(token, fetchImpl = fetch) {
+export async function verifyToken(token, accountId = "", fetchImpl = fetch) {
   if (!token) return { ok: false, reason: "空令牌" }
   try {
     const res = await fetchImpl(`${API_BASE}${P_USER_INFO}`, {
-      headers: mbHeaders(token), signal: AbortSignal.timeout(15_000),
+      headers: mbHeaders(token, accountId), signal: AbortSignal.timeout(15_000),
     })
     const { doc, ok, expired, code } = await parseMb(res)
     if (expired) return { ok: false, reason: `登录失效（code ${code}）` }
@@ -108,7 +111,7 @@ export async function verifyToken(token, fetchImpl = fetch) {
     const singer = doc?.data?.singerInfo ?? doc?.singerInfo ?? doc?.data
     const uid = String(singer?.id ?? doc?.data?.accountId ?? createHash("sha256").update(token).digest("hex").slice(0, 12))
     const displayName = String(singer?.name ?? doc?.data?.displayName ?? "")
-    return { ok: true, creds: { token, uid, displayName, source: "paste" } }
+    return { ok: true, creds: { token, uid, accountId: String(accountId ?? ""), displayName, source: "paste" } }
   } catch (e) {
     return { ok: false, reason: `网络失败：${e?.message ?? e}` }
   }

@@ -81,3 +81,15 @@ magpie provider list
 - `points/current` 响应的确切余额字段名（usage 已做多字段回退）
 
 这些不影响插件骨架可用，但登录后实测可进一步精确化。
+
+## 登录态实测修正（2026-12-08）
+
+以下都是登录后拿真实 token 打出来的结果，覆盖上面「未解项」中的若干条。
+
+- **AG-UI 与积分接口强制要求 `X-Account-Id`（正整数）**。缺这个头时 `/openapi/musicbuddy/api/agui/*` 与 `/api/points/current` 一律返回 `HTTP 401 · code=UNAUTHORIZED · 请求头 X-Account-Id 必须为正整数`，而 `/openapi/musicbuddy/user/info` 照常 200 —— 别把这个 401 误判成 token 失效。
+- 该值不在 token 里。前端把 `{ token, accountId }` 写在 `localStorage['musicBuddyHeaderToken:account']`，登录时必须与 `musicBuddyHeaderToken` 一起抓，否则等于没登录。
+- 模型目录实测 **15 条 / 10 个唯一 id**：同一个 id 会同时出现在 `text` 与 `lyrics` 两个 category 下（单价相同、用途不同），按 id 去重会丢信息，展示名里带上分类。
+- 上下文窗口 **1,048,576 tokens**（`context_usage_updated` 事件自报），不是 128k；`maxTokens` 仍为 32768。
+- `musicbuddy.run_billing_summary` 事件带本次扣费 `chargedPoints`（含 `breakdown`）；`context_usage_updated` 带 `usedInputTokens` / `contextWindowTokens`。流式翻译已用 `usedInputTokens` 填 `usage.prompt_tokens`；输出侧 token 数上游不给，`completion_tokens` 保持 0。
+- `points/current` 的余额字段确定是 `data.{availablePoints,frozenPoints,totalPoints}`。
+- **客户端 tools 会被上游接受，但不会被注入模型提示**。实测传 `get_weather` 后，模型仍去调用服务端自己的 `skill_load` / `websearch`（TOOL_CALL_START → TOOL_CALL_END，无 ARGS，服务端执行完直接产出文本）。因此本插件只做 tools 透传，不把服务端工具事件翻译成 OpenAI `tool_calls`——翻译了会让宿主去执行它自己已经执行过的工具。tools 定义只接受 `name` / `description` / `parameters` 三个字段，多一个 `metadata` 直接 400。
