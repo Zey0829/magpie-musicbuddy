@@ -29,7 +29,7 @@ MusicBuddy（腾讯音乐 AI 音乐创作平台，`https://www.musicbuddy.cn`）
 2. **真实扣分进 usage**：AG-UI CUSTOM 事件 `musicbuddy.run_billing_summary`（value: `{status,chargedPoints,frozenPoints,breakdown:{agentModelPoints,toolModelPoints,toolPoints},updatedAt}`）→ OpenAI `usage.charged_points` / `completion_tokens`（不再写死 0）。计费等式 `chargedPoints === agentModelPoints+toolModelPoints+toolPoints`，**settle 帧优先于 pending**，持续监听整条 SSE（不绑 RUN_FINISHED）。
 3. **计费账本进卡片**：`usage()` 增加「本次运行消耗」窗口（已结算 N 积分 · M 次调用），数据来自 `run_billing_summary` 真实结算，跨全局共享（兼容 magpie 双队列）。
 
-实测（真实 token）：流式与非流式 chat 均返回 `charged_points:1`、`billing_status:"settled"`；余额 9899→9898 与扣分闭合。
+实测（真实 token）：流式与非流式 chat 均返回 `charged_points:1`、`billing_status:"settled"`；余额 9899→9898 与扣分闭合。倍率徽章实测（0.1.2）：`ds-v4.1-flash → rate x0.10 → 0.10×`、`k3.1-pro → x1.86 → 1.86×`、`glm-5.3 → x0.60`，均带 `limit.context=1048576 → 1M`；无 `costMultiplier` 的 mureka 不显示倍率徽章。
 
 ## 登录方式
 
