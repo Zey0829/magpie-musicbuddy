@@ -6,6 +6,23 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, win32 } from "node:path"
 import { createServer } from "node:net"
+import http from "node:http"
+
+// 宿主 --preload 会 patch 全局 fetch 强制走代理；本地 CDP 探测必须用原生 http，绕开 patch。
+function httpJson(url, timeoutMs = 1500) {
+  return new Promise((resolve, reject) => {
+    const req = http.get(url, (res) => {
+      let data = ""
+      res.setEncoding("utf8")
+      res.on("data", (c) => { data += c })
+      res.on("end", () => {
+        try { resolve(JSON.parse(data)) } catch { reject(new Error("CDP 响应不是 JSON")) }
+      })
+    })
+    req.setTimeout(timeoutMs, () => req.destroy(new Error("CDP 探测超时")))
+    req.on("error", reject)
+  })
+}
 
 const WIN_EXES = [
   "chrome.exe", "msedge.exe", "360ChromeX.exe", "360chrome.exe", "360se.exe",
@@ -173,6 +190,10 @@ export async function browserTokenLogin({ url, timeoutMs = 5 * 60_000, signal, b
   if (!found?.path) throw new Error("没有可用的 Chromium 浏览器（Chrome / Edge / QQ / 360 都没找到）")
   const profile = mkdtempSync(join(tmpdir(), "musicbuddy-login-"))
   const port = await freePort()
+  // 浏览器进程显式清掉代理变量，避免它连本地 CDP 端口时绕道代理
+  const cleanEnv = { ...process.env }
+  for (const k of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) delete cleanEnv[k]
+  cleanEnv.NO_PROXY = cleanEnv.no_proxy = "*"
   const child = spawn(found.path, [
     `--remote-debugging-port=${port}`,
     `--user-data-dir=${profile}`,
@@ -183,7 +204,7 @@ export async function browserTokenLogin({ url, timeoutMs = 5 * 60_000, signal, b
     "--disable-sync",
     "--no-service-autorun",
     url,
-  ], { stdio: "ignore", windowsHide: false })
+  ], { stdio: "ignore", windowsHide: false, env: cleanEnv })
 
   const cleanup = () => {
     try { child.kill() } catch {}
@@ -195,9 +216,8 @@ export async function browserTokenLogin({ url, timeoutMs = 5 * 60_000, signal, b
     while (Date.now() < deadline) {
       if (signal?.aborted) throw new Error("登录已取消")
       try {
-        const res = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1000) })
-        if (res.ok) {
-          const pages = await res.json()
+        const pages = await httpJson(`http://127.0.0.1:${port}/json/list`)
+        if (Array.isArray(pages)) {
           pageWs = pages.find((p) => p.type === "page" && p.webSocketDebuggerUrl)?.webSocketDebuggerUrl ?? ""
           if (pageWs) break
         }

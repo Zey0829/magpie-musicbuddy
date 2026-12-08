@@ -114,7 +114,7 @@ test("工厂: 钩子齐全", async () => {
   assert.equal(p.auth.provider, "musicbuddy")
   assert.ok(p.config)
   assert.ok(p["chat.headers"])
-  assert.equal(p.auth.methods.length, 3)
+  assert.equal(p.auth.methods.length, 2) // 浏览器登录 + 粘贴 token；手机号走浏览器里的滑块，纯文本接口强制要 ticket
   assert.ok(p.auth.loader)
   assert.ok(p.auth.usage)
 })

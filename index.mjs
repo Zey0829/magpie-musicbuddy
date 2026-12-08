@@ -14,7 +14,7 @@ import {
 } from "./src/constants.mjs"
 import {
   credsOf, recordOf, successOf, writeBackup, readBackup, mbHeaders,
-  verifyToken, sendSms, mobileLogin, qqExchange, wxExchange, parseMb,
+  verifyToken, parseMb,
 } from "./src/credential.mjs"
 import {
   loadModels, createSession, openaiToAgui, translateAguiStream, translateAguiJson, uuid,
@@ -247,34 +247,10 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
             }
           },
         },
-        {
-          type: "oauth",
-          label: "手机号 + 验证码",
-          prompts: [
-            { type: "text", key: "phone", message: "手机号", placeholder: "13800138000" },
-            { type: "text", key: "code", message: "短信验证码", placeholder: "6 位验证码" },
-          ],
-          async authorize(inputs) {
-            return {
-              url: "",
-              instructions: "先点「发送验证码」或直接填入已收到的验证码。注意：滑块验证需在网页完成，纯短信接口可能要求 ticket。",
-              method: "code",
-              placeholder: "验证码",
-              async callback(code) {
-                const phone = String(inputs?.phone ?? "").trim()
-                const identifycode = String(code ?? inputs?.code ?? "").trim()
-                if (!phone || !identifycode) return { type: "failed", error: "需要手机号和验证码" }
-                const r = await mobileLogin(phone, identifycode)
-                if (!r.ok) return { type: "failed", error: r.reason }
-                const creds = r.creds
-                const record = successOf(creds)
-                await persist(record)
-                await writeBackup(creds)
-                return record
-              },
-            }
-          },
-        },
+        // 注：手机号+验证码在纯文本 prompt 里走不通——sendByPhoneVerify 强制要求
+        // 腾讯滑块的 ticket/randstr（实测 code 010001「消息校验凭据不能为空」），
+        // 而滑块只能在真实浏览器完成。手机号登录请走上面的「浏览器登录」，
+        // 在隔离浏览器窗口里完成微信/QQ/手机号+滑块登录，由 CDP 抓取 token。
       ],
 
       async refresh(auth) {
