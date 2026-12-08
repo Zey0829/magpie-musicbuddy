@@ -153,22 +153,44 @@ test("工厂: 钩子齐全", async () => {
   assert.ok(p.auth.checkin, "签到钩子必须存在（MusicBuddy 为登录自动发，返回 done + 说明）")
 })
 
-// ─── 签到钩子契约：MusicBuddy 无独立签到端点，查 reward-rules 后如实返回 done ──
-test("checkin: 登录自动发积分，返回 done + 1000 说明；未登录返回 inactive", async () => {
+// ─── 签到钩子契约：查流水按北京时间判断今日是否真有「每日登录」入账，
+//      绝不读静态规则谎报 done（实测旧实现虚报 1000 分，实际没到账）──
+test("checkin: 今日有每日登录入账→done；无入账→captcha（不谎报）；未登录→inactive", async () => {
   const p = await MusicBuddyPlugin({})
   const originalFetch = globalThis.fetch
+  const mkResp = (items) => new Response(JSON.stringify({ code: "0", data: { items } }),
+    { status: 200, headers: { "content-type": "application/json" } })
+  // 北京时间今天
+  const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date())
   try {
-    globalThis.fetch = async () => new Response(JSON.stringify({
-      code: "0", data: { items: [
-        { scene: "FIRST_LOGIN", rewardPoints: 10000, validityDays: 30 },
-        { scene: "DAILY_LOGIN", rewardPoints: 1000, validityDays: 1 },
-      ] },
-    }), { status: 200, headers: { "content-type": "application/json" } })
+    // 场景1：今天有「每日登录」GRANT +1000 → done（真到账）
+    globalThis.fetch = async () => mkResp([
+      { title: "每日登录MusicBuddy赠送", pointDelta: 1000, entryType: "GRANT", occurredTime: `${today} 08:00:00` },
+      { title: "DeepSeek V4.1 Flash · 模型调用", pointDelta: -1, entryType: "DEDUCTION", occurredTime: `${today} 09:00:00` },
+    ])
     const done = await p.auth.checkin(async () => ({ access: "token:TESTTOKEN" }))
     assert.equal(done.outcome, "done")
-    assert.match(done.message, /1000 积分/)
-    assert.match(done.message, /1 天内有效/)
-    // 无 token → inactive，不发请求
+    assert.equal(done.credit, 1000)
+    assert.match(done.message, /已到账/)
+
+    // 场景2：只有首次登录 +10000，没有今天的每日登录 → captcha（如实提示去官网登录）
+    globalThis.fetch = async () => mkResp([
+      { title: "首次登录MusicBuddy赠送", pointDelta: 10000, entryType: "GRANT", occurredTime: `${today} 08:00:00` },
+    ])
+    const cap = await p.auth.checkin(async () => ({ access: "token:TESTTOKEN" }))
+    assert.equal(cap.outcome, "captcha")
+    assert.match(cap.message, /尚未到账/)
+
+    // 场景3：有每日登录 GRANT 但是昨天的 → 不算今天，captcha
+    const yesterday = new Date(Date.now() - 86400000)
+    const yd = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).format(yesterday)
+    globalThis.fetch = async () => mkResp([
+      { title: "每日登录MusicBuddy赠送", pointDelta: 1000, entryType: "GRANT", occurredTime: `${yd} 08:00:00` },
+    ])
+    const stale = await p.auth.checkin(async () => ({ access: "token:TESTTOKEN" }))
+    assert.equal(stale.outcome, "captcha")
+
+    // 场景4：无 token → inactive，不发请求
     const off = await p.auth.checkin(async () => ({}))
     assert.equal(off.outcome, "inactive")
   } finally {

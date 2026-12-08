@@ -10,7 +10,7 @@ import { createHash } from "node:crypto"
 import {
   PROVIDER, PROVIDER_NAME, ORIGIN, API_BASE, CLIENT_VERSION, ICON,
   STATIC_MODELS, SESSION_TTL_MS, DEFAULT_MAX_TOKENS,
-  P_POINTS_CURRENT, P_POINTS_RULES, P_POINTS_REWARD_RULES,
+  P_POINTS_CURRENT, P_POINTS_RULES, P_POINTS_CONSUMPTIONS,
   P_REFERRAL_OVERVIEW, P_CHAT, LOGIN_URL,
 } from "./src/constants.mjs"
 import {
@@ -266,10 +266,13 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
         return undefined
       },
 
-      // 签到：MusicBuddy 没有独立签到端点——每日 1000 积分在登录时由服务端自动发放
-      // （见 evidence/features.md §6.2 + auth-points.md §3.6 登录态实测）。
-      // 这里不谎报 claimed（插件没真的发积分），而是查 reward-rules 后如实返回 done，
-      // 让 magpie 每天显示「每日登录奖励已自动到账」。
+      // 签到：MusicBuddy 没有独立签到端点——每日 1000 积分在「真实登录接口调用那一刻」
+      // 由服务端自动发（见 evidence/features.md §6.2 + auth-points.md §3.6 登录态实测）。
+      // 插件持有的是长期 token，每天调 checkin 时并没有重新登录，所以不能谎报 claimed/done。
+      // 正确做法：查 consumptions 流水，按北京时间判断今天是否真有「每日登录」入账：
+      //   有 → done（真的到账了）；没有 → captcha（需用户去官网登录一次，插件无法代领）。
+      // 实测依据（2026-12-08）：流水仅 1 条 GRANT（首次登录 +10000），无任何 DAILY_LOGIN
+      // +1000 记录，余额 9910=10000-模型扣费，证明旧实现读静态规则报「已发放」是虚报。
       async checkin(getAuth) {
         let creds
         try { creds = credsOf(await getAuth()) } catch {
@@ -277,19 +280,36 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
         }
         if (!creds.token) return { outcome: "inactive", message: "未登录 MusicBuddy" }
         try {
-          const res = await fetch(`${API_BASE}${P_POINTS_REWARD_RULES}`, {
+          // 北京时间今天（magpie checkin 按北京时间，一天一次）
+          const today = new Intl.DateTimeFormat("en-CA", {
+            timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
+          }).format(new Date()) // YYYY-MM-DD
+          const res = await fetch(`${API_BASE}${P_POINTS_CONSUMPTIONS}?pageNo=1&pageSize=100`, {
             headers: mbHeaders(creds.token), signal: AbortSignal.timeout(numOption("timeoutMs", 15000)),
           })
           const { doc, ok, expired } = await parseMb(res)
           if (expired) return { outcome: "inactive", message: "登录已失效，请重新登录" }
-          if (!ok) return { outcome: "failed", message: "读取积分规则失败" }
-          const daily = (doc?.data?.items ?? []).find((x) => x?.scene === "DAILY_LOGIN")
-          if (!daily) return { outcome: "inactive", message: "该账号无每日登录奖励活动" }
-          const pts = Number(daily.rewardPoints) || 0
-          const days = Number(daily.validityDays) || 0
+          if (!ok) return { outcome: "failed", message: "读取积分流水失败" }
+          const items = doc?.data?.items ?? []
+          // 今天的「每日登录」入账：GRANT + 正积分 + title 含"每日登录" + 北京时间今天
+          const daily = items.find((x) => {
+            if (x?.entryType !== "GRANT" || !(Number(x?.pointDelta) > 0)) return false
+            const t = String(x?.title ?? "")
+            if (!/每日登录/.test(t)) return false
+            const when = String(x?.occurredTime ?? x?.businessDate ?? "")
+            return when.startsWith(today)
+          })
+          if (daily) {
+            return {
+              outcome: "done",
+              credit: Number(daily.pointDelta) || 0,
+              message: `今日每日登录奖励 ${daily.pointDelta} 积分已到账（MusicBuddy 登录即发，无手动签到）。`,
+            }
+          }
+          // 今天没有入账记录：不能谎报。返回 captcha 让 magpie 提示用户去官网登录领取。
           return {
-            outcome: "done",
-            message: `每日登录已自动发放 ${pts} 积分（${days} 天内有效）；MusicBuddy 无手动签到，登录即到账。`,
+            outcome: "captcha",
+            message: "今日每日登录 1000 积分尚未到账：MusicBuddy 无手动签到接口，需打开官网登录一次才会自动发放，插件无法代领。",
           }
         } catch (e) {
           return { outcome: "failed", message: `检查签到失败：${e?.message ?? e}` }
