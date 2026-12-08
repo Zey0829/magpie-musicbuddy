@@ -1,0 +1,126 @@
+// 单元/契约测试：node --test test.mjs
+import { test } from "node:test"
+import assert from "node:assert/strict"
+import { credsOf, recordOf, successOf, mbHeaders, parseMb } from "./src/credential.mjs"
+import { openaiToAgui, parseAguiSSE, translateAguiStream, translateAguiJson, loadModels } from "./src/agui.mjs"
+import { MusicBuddyPlugin, _internal } from "./index.mjs"
+
+// ─── 凭据 ───────────────────────────────────────────────────────────────────
+test("credsOf: token: 前缀", () => {
+  const c = credsOf({ access: "token:abc123" })
+  assert.equal(c.token, "abc123")
+  assert.ok(c.uid)
+})
+test("credsOf: metadata.token 回退", () => {
+  const c = credsOf({ access: "", metadata: { token: "meta-tok", uid: "u1", displayName: "歌手" } })
+  assert.equal(c.token, "meta-tok")
+  assert.equal(c.uid, "u1")
+  assert.equal(c.displayName, "歌手")
+})
+test("credsOf: cookie 头提取", () => {
+  const c = credsOf({ access: "cookie:tme-header-token=XYZ; other=1" })
+  assert.equal(c.token, "XYZ")
+})
+test("recordOf/successOf: 顶层字段 + 合法 expires", () => {
+  const r = successOf({ token: "t", uid: "u", displayName: "n" })
+  assert.equal(r.type, "success")
+  assert.equal(r.access, "token:t")
+  assert.ok(r.expires > Date.now())
+  assert.equal(r.metadata.token, "t")
+})
+test("mbHeaders: 鉴权头齐全", () => {
+  const h = mbHeaders("tok")
+  assert.equal(h["tme-header-token"], "tok")
+  assert.equal(h["X-MusicBuddy-Client-Version"], "20261204T111152301Z")
+  assert.ok(h["tme-header-trace"])
+})
+test("parseMb: 090001 = expired", async () => {
+  const res = new Response(JSON.stringify({ code: "090001", success: false }), { status: 200 })
+  const { expired, code } = await parseMb(res)
+  assert.equal(expired, true)
+  assert.equal(code, "090001")
+})
+
+// ─── 协议转换 ───────────────────────────────────────────────────────────────
+test("openaiToAgui: 基础转换", () => {
+  const body = {
+    model: "model-x",
+    messages: [
+      { role: "system", content: "你是音乐助手" },
+      { role: "user", content: "写首歌" },
+      { role: "assistant", content: "好的" },
+    ],
+    stream: true,
+  }
+  const a = openaiToAgui(body, "thread-1", "model-x")
+  assert.equal(a.threadId, "thread-1")
+  assert.equal(a.messages.length, 2)   // system 被移出
+  assert.equal(a.messages[0].role, "user")
+  assert.equal(a.messages[0].content, "写首歌")
+  const state = JSON.parse(a.state)
+  assert.equal(state.model_id, "model-x")
+  assert.equal(state.system_prompt, "你是音乐助手")
+  assert.ok(a.runId)
+})
+test("parseAguiSSE: 解析多帧", async () => {
+  const sse = 'data: {"type":"RUN_STARTED"}\n\ndata: {"type":"TEXT_MESSAGE_CONTENT","delta":"你好"}\n\ndata: {"type":"RUN_FINISHED"}\n\n'
+  const res = new Response(sse)
+  const evs = []
+  for await (const e of parseAguiSSE(res.body)) evs.push(e)
+  assert.equal(evs.length, 3)
+  assert.equal(evs[1].delta, "你好")
+})
+test("translateAguiStream: AG-UI → OpenAI chunk", async () => {
+  const sse = [
+    'data: {"type":"RUN_STARTED"}',
+    'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"写"}',
+    'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"歌"}',
+    'data: {"type":"CUSTOM","name":"render.x","value":{}}',
+    'data: {"type":"RUN_FINISHED"}',
+  ].join("\n\n") + "\n\n"
+  const res = new Response(sse, { headers: { "content-type": "text/event-stream" } })
+  const out = translateAguiStream(res, { model: "m", wantUsage: true })
+  assert.equal(out.headers.get("content-type"), "text/event-stream; charset=utf-8")
+  const text = await out.text()
+  assert.ok(text.includes('"content":"写"'))
+  assert.ok(text.includes('"content":"歌"'))
+  assert.ok(text.includes('"finish_reason":"stop"'))
+  assert.ok(text.includes("data: [DONE]"))
+  assert.ok(!text.includes("render.x"))   // CUSTOM 被忽略
+})
+test("translateAguiJson: 非流式聚合", async () => {
+  const sse = 'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"A"}\n\ndata: {"type":"TEXT_MESSAGE_CONTENT","delta":"B"}\n\ndata: {"type":"RUN_FINISHED"}\n\n'
+  const res = new Response(sse)
+  const out = await translateAguiJson(res, { model: "m" })
+  const doc = await out.json()
+  assert.equal(doc.choices[0].message.content, "AB")
+  assert.equal(doc.object, "chat.completion")
+})
+test("loadModels: 解析模型目录", async () => {
+  const mockFetch = async () => new Response(JSON.stringify({
+    ok: true,
+    models: [{ id: "m1", label: "模型一", category: "text", costMultiplier: 1 }],
+  }), { status: 200 })
+  const models = await loadModels("tok", mockFetch)
+  assert.ok(models.m1)
+  assert.equal(models.m1.name, "模型一")
+})
+
+// ─── 工厂契约 ───────────────────────────────────────────────────────────────
+test("工厂: 钩子齐全", async () => {
+  const p = await MusicBuddyPlugin({})
+  assert.equal(p.provider.id, "musicbuddy")
+  assert.equal(p.auth.provider, "musicbuddy")
+  assert.ok(p.config)
+  assert.ok(p["chat.headers"])
+  assert.equal(p.auth.methods.length, 3)
+  assert.ok(p.auth.loader)
+  assert.ok(p.auth.usage)
+})
+test("config: 声明 provider 与模型", async () => {
+  const p = await MusicBuddyPlugin({})
+  const cfg = { provider: {} }
+  p.config(cfg)
+  assert.ok(cfg.provider.musicbuddy)
+  assert.ok(cfg.provider.musicbuddy.models["musicbuddy-auto"])
+})
