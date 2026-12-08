@@ -6,7 +6,7 @@ import { join } from "node:path"
 import {
   PROVIDER, ORIGIN, API_BASE, PASSPORT_BASE, LOGIN_URL, CLIENT_VERSION,
   HEADER_TOKEN, P_SMS_SEND, P_MOBILE_LOGIN, P_CHECK_PHONE,
-  P_QQ_LOGIN, P_USER_INFO, SESSION_TTL_MS,
+  P_QQ_LOGIN, P_USER_INFO, P_WX_QUICK, SESSION_TTL_MS,
 } from "./constants.mjs"
 
 const BACKUP_DIR = join(homedir(), ".cache", "magpie")

@@ -6,6 +6,7 @@ import { openaiToAgui, parseAguiSSE, translateAguiStream, translateAguiJson, loa
 import { MusicBuddyPlugin, _internal } from "./index.mjs"
 import { findBrowser, cdpToken } from "./src/browser-login.mjs"
 import * as C from "./src/constants.mjs"
+import { readFileSync } from "node:fs"
 
 // ─── 端点常量：凡是与 API_BASE(=.../openapi/musicbuddy) 拼接的 P_* 必须是相对路径，
 //      否则会重复前缀返回 090013（曾导致 verifyToken 全部失败）。ORIGIN+P_* 的例外。
@@ -17,6 +18,23 @@ test("端点常量: API_BASE 拼接的 P_* 不带完整前缀", () => {
     assert.ok(!C[name].startsWith("/openapi/musicbuddy"), `${name}=${C[name]} 会与 API_BASE 重复拼接`)
   }
   assert.equal(C.P_USER_INFO, "/user/info")
+})
+
+// ─── 所有 P_* 使用点必须已 import（曾漏 import P_CHAT → 所有 chat 报 503） ──
+test("模块: 用到的 P_* 都已导入", () => {
+  const dir = new URL(".", import.meta.url)
+  for (const f of ["index.mjs", "src/agui.mjs", "src/credential.mjs"]) {
+    const src = readFileSync(new URL(f, dir), "utf8")
+    const used = [...new Set([...src.matchAll(/\b(P_[A-Z_]+)\b/g)].map((m) => m[1]))]
+    const imported = new Set()
+    for (const m of src.matchAll(/import\s*\{([^}]+)\}\s*from/g))
+      for (const x of m[1].split(",")) {
+        imported.add(x.trim().split(/\s+as\s+/)[0])
+      }
+    const defined = new Set([...src.matchAll(/export const (P_[A-Z_]+)/g)].map((m) => m[1]))
+    const missing = used.filter((x) => !imported.has(x) && !defined.has(x))
+    assert.equal(missing.length, 0, `${f} 未导入: ${missing.join(",")}`)
+  }
 })
 
 // ─── 凭据 ───────────────────────────────────────────────────────────────────
@@ -71,7 +89,9 @@ test("openaiToAgui: 基础转换", () => {
   assert.equal(a.messages.length, 2)   // system 被移出
   assert.equal(a.messages[0].role, "user")
   assert.equal(a.messages[0].content, "写首歌")
-  const state = JSON.parse(a.state)
+  // 实测 2026-12-08：state 必须是对象，不能 stringify（否则 chat 400）
+  assert.equal(typeof a.state, "object")
+  const state = a.state
   assert.equal(state.model_id, "model-x")
   assert.equal(state.system_prompt, "你是音乐助手")
   assert.ok(a.runId)

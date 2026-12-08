@@ -45,10 +45,11 @@ export async function loadModels(token, fetchImpl = fetch) {
 // ─── 会话管理 ────────────────────────────────────────────────────────────────
 /** POST /api/agui/sessions/create → session.id（threadId） */
 export async function createSession(token, stateObj, fetchImpl = fetch) {
+  // 实测 2026-12-08：body 要裸 state 对象，不是 {state: "..."}（后者 400「state 必须是对象」）
   const res = await fetchImpl(`${API_BASE}${P_SESSION_CREATE}`, {
     method: "POST",
     headers: mbHeaders(token),
-    body: JSON.stringify({ state: JSON.stringify(stateObj ?? {}) }),
+    body: JSON.stringify(stateObj ?? {}),
     signal: AbortSignal.timeout(20_000),
   })
   const { doc, ok, expired, code } = await parseMb(res)
@@ -92,7 +93,7 @@ export function openaiToAgui(body, threadId, modelId) {
     threadId,
     runId: uuid(),
     messages: aguiMessages,
-    state: JSON.stringify(state),
+    state,   // 实测 2026-12-08：必须是对象，stringify 后 chat 返回 400「state 必须是对象」
     tools: [],
     context: [],
     forwardedProps: { clientRuntime: "magpie", clientCapabilities: [] },

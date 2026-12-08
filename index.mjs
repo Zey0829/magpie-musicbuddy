@@ -10,7 +10,7 @@ import { createHash } from "node:crypto"
 import {
   PROVIDER, PROVIDER_NAME, ORIGIN, API_BASE, CLIENT_VERSION, ICON,
   STATIC_MODELS, SESSION_TTL_MS, DEFAULT_MAX_TOKENS,
-  P_POINTS_CURRENT, P_POINTS_RULES, P_REFERRAL_OVERVIEW, LOGIN_URL,
+  P_POINTS_CURRENT, P_POINTS_RULES, P_REFERRAL_OVERVIEW, P_CHAT, LOGIN_URL,
 } from "./src/constants.mjs"
 import {
   credsOf, recordOf, successOf, writeBackup, readBackup, mbHeaders,
