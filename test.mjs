@@ -150,6 +150,30 @@ test("工厂: 钩子齐全", async () => {
   assert.equal(p.auth.methods.length, 2) // 浏览器登录 + 粘贴 token；手机号走浏览器里的滑块，纯文本接口强制要 ticket
   assert.ok(p.auth.loader)
   assert.ok(p.auth.usage)
+  assert.ok(p.auth.checkin, "签到钩子必须存在（MusicBuddy 为登录自动发，返回 done + 说明）")
+})
+
+// ─── 签到钩子契约：MusicBuddy 无独立签到端点，查 reward-rules 后如实返回 done ──
+test("checkin: 登录自动发积分，返回 done + 1000 说明；未登录返回 inactive", async () => {
+  const p = await MusicBuddyPlugin({})
+  const originalFetch = globalThis.fetch
+  try {
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      code: "0", data: { items: [
+        { scene: "FIRST_LOGIN", rewardPoints: 10000, validityDays: 30 },
+        { scene: "DAILY_LOGIN", rewardPoints: 1000, validityDays: 1 },
+      ] },
+    }), { status: 200, headers: { "content-type": "application/json" } })
+    const done = await p.auth.checkin(async () => ({ access: "token:TESTTOKEN" }))
+    assert.equal(done.outcome, "done")
+    assert.match(done.message, /1000 积分/)
+    assert.match(done.message, /1 天内有效/)
+    // 无 token → inactive，不发请求
+    const off = await p.auth.checkin(async () => ({}))
+    assert.equal(off.outcome, "inactive")
+  } finally {
+    globalThis.fetch = originalFetch
+  }
 })
 test("浏览器登录: 本机能找到 Chromium", () => {
   const b = findBrowser()

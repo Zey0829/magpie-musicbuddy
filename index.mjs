@@ -10,7 +10,8 @@ import { createHash } from "node:crypto"
 import {
   PROVIDER, PROVIDER_NAME, ORIGIN, API_BASE, CLIENT_VERSION, ICON,
   STATIC_MODELS, SESSION_TTL_MS, DEFAULT_MAX_TOKENS,
-  P_POINTS_CURRENT, P_POINTS_RULES, P_REFERRAL_OVERVIEW, P_CHAT, LOGIN_URL,
+  P_POINTS_CURRENT, P_POINTS_RULES, P_POINTS_REWARD_RULES,
+  P_REFERRAL_OVERVIEW, P_CHAT, LOGIN_URL,
 } from "./src/constants.mjs"
 import {
   credsOf, recordOf, successOf, writeBackup, readBackup, mbHeaders,
@@ -263,6 +264,36 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
         if (!creds.token) throw Object.assign(new Error("未登录"), { signIn: "expired" })
         // MusicBuddy 无独立 refresh 端点；token 未过期就继续用，不误判掉线（陷阱 #84/#85）
         return undefined
+      },
+
+      // 签到：MusicBuddy 没有独立签到端点——每日 1000 积分在登录时由服务端自动发放
+      // （见 evidence/features.md §6.2 + auth-points.md §3.6 登录态实测）。
+      // 这里不谎报 claimed（插件没真的发积分），而是查 reward-rules 后如实返回 done，
+      // 让 magpie 每天显示「每日登录奖励已自动到账」。
+      async checkin(getAuth) {
+        let creds
+        try { creds = credsOf(await getAuth()) } catch {
+          return { outcome: "failed", message: "读取登录态失败" }
+        }
+        if (!creds.token) return { outcome: "inactive", message: "未登录 MusicBuddy" }
+        try {
+          const res = await fetch(`${API_BASE}${P_POINTS_REWARD_RULES}`, {
+            headers: mbHeaders(creds.token), signal: AbortSignal.timeout(numOption("timeoutMs", 15000)),
+          })
+          const { doc, ok, expired } = await parseMb(res)
+          if (expired) return { outcome: "inactive", message: "登录已失效，请重新登录" }
+          if (!ok) return { outcome: "failed", message: "读取积分规则失败" }
+          const daily = (doc?.data?.items ?? []).find((x) => x?.scene === "DAILY_LOGIN")
+          if (!daily) return { outcome: "inactive", message: "该账号无每日登录奖励活动" }
+          const pts = Number(daily.rewardPoints) || 0
+          const days = Number(daily.validityDays) || 0
+          return {
+            outcome: "done",
+            message: `每日登录已自动发放 ${pts} 积分（${days} 天内有效）；MusicBuddy 无手动签到，登录即到账。`,
+          }
+        } catch (e) {
+          return { outcome: "failed", message: `检查签到失败：${e?.message ?? e}` }
+        }
       },
 
       async loader(getAuth) {

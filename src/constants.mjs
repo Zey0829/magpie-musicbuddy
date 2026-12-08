@@ -27,9 +27,13 @@ export const P_SESSIONS = "/api/agui/sessions"
 // 积分/账号端点
 export const P_POINTS_CURRENT = "/api/points/current"
 export const P_POINTS_RULES = "/api/points/rules"
+export const P_POINTS_REWARD_RULES = "/api/points/reward-rules"
+export const P_POINTS_EXPIRATIONS = "/api/points/upcoming-expirations"
 export const P_POINTS_CONSUMPTIONS = "/api/points/consumptions"
 export const P_USER_INFO = "/user/info"
 export const P_REFERRAL_OVERVIEW = "/api/referral/overview"
+export const P_REFERRAL_BIND = "/api/referral/bind"
+export const CAMPAIGN_KEY = "musicbuddy-msl"               // 邀请活动 key（登录态实测有效）
 
 // 登录端点
 export const P_SMS_SEND = "/openapi/musicbuddy/sms/verifycode/sendByPhoneVerify"
