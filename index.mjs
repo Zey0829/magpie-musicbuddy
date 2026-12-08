@@ -712,22 +712,39 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
         }).format(new Date())   // YYYY-MM-DD（magpie 的 checkin 也按北京时间一天一次）
         const sig = () => signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000)
 
-        // 查今日「每日登录」入账：GRANT + 正分 + title 含「每日登录」+ 北京时间今天
+        // 查今日「每日登录」入账：GRANT + title 含「每日登录」+ 北京时间今天。
+        // ⚠ 必须翻页：pageSize 上限 100，今天流水超过 100 条时那笔入账会掉到第 2 页，
+        //   只看第 1 页会把「今天已签」误判成「没签」，于是重复打 bootstrap（写请求）。
+        //   列表按时间倒序，翻到出现早于今天的流水就停；上限 3 页兜底。
+        const MAX_PAGES = 3
         const queryToday = async () => {
-          const res = await fetch(`${API_BASE}${P_POINTS_CONSUMPTIONS}?page=1&pageSize=100`, {
-            headers: mbHeaders(creds.token, creds.accountId), signal: sig(),
-          })
-          const { doc, ok, expired, missingAccount } = await parseMb(res)
-          if (missingAccount) return { error: "missingAccount" }
-          if (expired) return { error: "expired" }
-          if (!ok) return { error: "queryFailed" }
-          const items = doc?.data?.items ?? []
-          const daily = items.find((x) => {
-            if (x?.entryType !== "GRANT" || !(Number(x?.pointDelta) > 0)) return false
-            if (!/每日登录/.test(String(x?.title ?? ""))) return false
-            return String(x?.occurredTime ?? x?.businessDate ?? "").startsWith(today)
-          })
-          return daily ? { credit: Number(daily.pointDelta) || 0 } : {}
+          for (let page = 1; page <= MAX_PAGES; page++) {
+            const res = await fetch(`${API_BASE}${P_POINTS_CONSUMPTIONS}?page=${page}&pageSize=100`, {
+              headers: mbHeaders(creds.token, creds.accountId), signal: sig(),
+            })
+            const { doc, ok, expired, missingAccount } = await parseMb(res)
+            if (missingAccount) return { error: "missingAccount" }
+            if (expired) return { error: "expired" }
+            if (!ok) return { error: "queryFailed" }
+            const items = Array.isArray(doc?.data?.items) ? doc.data.items : []
+            if (!items.length) return {}
+            const daily = items.find((x) => {
+              if (x?.entryType !== "GRANT") return false
+              if (!/每日登录/.test(String(x?.title ?? ""))) return false
+              // ⚠ 不要求 pointDelta > 0：0 分入账也是入账，用 > 0 会把它当成没签。
+              return Number.isFinite(Number(x?.pointDelta))
+            })
+            // ⚠ 「签没签」用 found 判断，不能用 credit 是否为真值：0 分入账时 falsy，
+            //   会被当成没签、再打一次 bootstrap。
+            if (daily) {
+              const when = String(daily?.occurredTime ?? daily?.businessDate ?? "")
+              if (when.startsWith(today)) return { found: true, credit: Number(daily.pointDelta) || 0 }
+            }
+            const last = String(items[items.length - 1]?.occurredTime ?? items[items.length - 1]?.businessDate ?? "")
+            if (!last.startsWith(today)) return {}   // 已翻到昨天，后面不会再有今天的入账
+            if (items.length < 100) return {}         // 已是最后一页
+          }
+          return {}
         }
 
         try {
@@ -736,7 +753,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
           if (before.error === "missingAccount") return { outcome: "failed", message: "缺少 X-Account-Id（账号 ID），请重新登录以补全" }
           if (before.error === "expired") return { outcome: "inactive", message: "登录已失效，请重新登录" }
           if (before.error === "queryFailed") return { outcome: "failed", message: "读取积分流水失败" }
-          if (before.credit) {
+          if (before.found) {
             return { outcome: "done", credit: before.credit,
               message: `今日每日登录奖励 ${before.credit} 积分已到账。` }
           }
@@ -755,7 +772,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
           const after = await queryToday()
           if (after.error === "expired") return { outcome: "inactive", message: "登录已失效，请重新登录" }
           if (after.error === "queryFailed") return { outcome: "failed", message: "复核积分流水失败" }
-          if (after.credit) {
+          if (after.found) {
             return { outcome: "done", credit: after.credit,
               message: `已自动签到：每日登录奖励 ${after.credit} 积分到账。` }
           }

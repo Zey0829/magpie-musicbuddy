@@ -400,6 +400,63 @@ test("自动签到: 今天已入账 → 直接 done，不调 bootstrap（幂等�
   }
 })
 
+test("自动签到: 入账落在第 2 页（今日流水 >100 条）→ 仍判已签，不重复打 bootstrap", async () => {
+  const p = await MusicBuddyPlugin({})
+  const origFetch = globalThis.fetch
+  const auth = async () => ({ access: "token:t", metadata: { token: "t", uid: "u", accountId: "42" } })
+  const stamp = `${new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date())} 08:00:00`
+  // 第 1 页塞满 100 条今天的普通扣分流水，把「每日登录」挤到第 2 页
+  const filler = Array.from({ length: 100 }, (_, i) => ({
+    title: `对话扣分 ${i}`, entryType: "DEDUCTION", pointDelta: -1, occurredTime: stamp,
+  }))
+  const calls = []
+  globalThis.fetch = async (url, init) => {
+    const u = String(url)
+    calls.push({ url: u, method: init?.method ?? "GET" })
+    if (/\/api\/session\/bootstrap$/.test(u)) {
+      return new Response(JSON.stringify({ code: "0", data: null }),
+        { status: 200, headers: { "content-type": "application/json" } })
+    }
+    const page = Number(new URL(u, "http://x").searchParams.get("page") ?? 1)
+    const items = page === 1
+      ? filler
+      : [{ title: "每日登录MusicBuddy赠送", entryType: "GRANT", pointDelta: 1000, occurredTime: stamp }]
+    return new Response(JSON.stringify({ code: "0", data: { items } }),
+      { status: 200, headers: { "content-type": "application/json" } })
+  }
+  try {
+    const r = await p.auth.checkin(auth)
+    assert.equal(r.outcome, "done")
+    assert.equal(r.credit, 1000)
+    assert.ok(calls.filter((c) => /consumptions/.test(c.url)).length >= 2, "应翻到第 2 页")
+    assert.equal(calls.filter((c) => /bootstrap/.test(c.url)).length, 0, "第 2 页有入账时不应再触发 bootstrap")
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test("自动签到: 入账 0 分也算已签 → done，不重复打 bootstrap", async () => {
+  const p = await MusicBuddyPlugin({})
+  const origFetch = globalThis.fetch
+  const auth = async () => ({ access: "token:t", metadata: { token: "t", uid: "u", accountId: "42" } })
+  const stamp = `${new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date())} 09:00:00`
+  const calls = []
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), method: init?.method ?? "GET" })
+    return new Response(JSON.stringify({ code: "0", data: { items: [
+      { title: "每日登录MusicBuddy赠送", entryType: "GRANT", pointDelta: 0, occurredTime: stamp },
+    ] } }), { status: 200, headers: { "content-type": "application/json" } })
+  }
+  try {
+    const r = await p.auth.checkin(auth)
+    assert.equal(r.outcome, "done", "0 分入账也是入账")
+    assert.equal(r.credit, 0)
+    assert.equal(calls.filter((c) => /bootstrap/.test(c.url)).length, 0, "0 分不应被当成没签")
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
 test("自动签到: bootstrap 回登录失效(090001) → inactive，不虚报", async () => {
   const p = await MusicBuddyPlugin({})
   const origFetch = globalThis.fetch
