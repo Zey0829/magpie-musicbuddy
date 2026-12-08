@@ -9,7 +9,7 @@
 import { createHash } from "node:crypto"
 import {
   PROVIDER, PROVIDER_NAME, ORIGIN, API_BASE, CLIENT_VERSION, ICON,
-  STATIC_MODELS, SESSION_TTL_MS, DEFAULT_MAX_TOKENS,
+  STATIC_MODELS, SESSION_TTL_MS, DEFAULT_MAX_TOKENS, DEFAULT_MODEL,
   P_POINTS_CURRENT, P_POINTS_RULES, P_POINTS_CONSUMPTIONS,
   P_REFERRAL_OVERVIEW, P_CHAT, LOGIN_URL,
 } from "./src/constants.mjs"
@@ -86,7 +86,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
     }
     if (!parsed || typeof parsed !== "object") return errorResponse("请求体为空", 400, CODES.invalidRequest)
 
-    const model = String(parsed.model ?? "musicbuddy-auto")
+    const model = String(parsed.model ?? DEFAULT_MODEL)
     const wantStream = parsed.stream === true
 
     // 创建/复用 AG-UI 会话

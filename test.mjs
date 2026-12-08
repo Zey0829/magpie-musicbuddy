@@ -110,6 +110,7 @@ test("translateAguiStream: AG-UI → OpenAI chunk", async () => {
     'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"写"}',
     'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"歌"}',
     'data: {"type":"CUSTOM","name":"render.x","value":{}}',
+    'data: {"type":"CUSTOM","name":"context_usage_updated","value":{"usedInputTokens":34240,"contextWindowTokens":1048576}}',
     'data: {"type":"RUN_FINISHED"}',
   ].join("\n\n") + "\n\n"
   const res = new Response(sse, { headers: { "content-type": "text/event-stream" } })
@@ -121,6 +122,8 @@ test("translateAguiStream: AG-UI → OpenAI chunk", async () => {
   assert.ok(text.includes('"finish_reason":"stop"'))
   assert.ok(text.includes("data: [DONE]"))
   assert.ok(!text.includes("render.x"))   // CUSTOM 被忽略
+  assert.ok(text.includes('"prompt_tokens":34240'), "usage.prompt_tokens 应用 usedInputTokens 真值")
+  assert.ok(text.includes('"total_tokens":34240'))
 })
 test("translateAguiJson: 非流式聚合", async () => {
   const sse = 'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"A"}\n\ndata: {"type":"TEXT_MESSAGE_CONTENT","delta":"B"}\n\ndata: {"type":"RUN_FINISHED"}\n\n'
@@ -133,11 +136,18 @@ test("translateAguiJson: 非流式聚合", async () => {
 test("loadModels: 解析模型目录", async () => {
   const mockFetch = async () => new Response(JSON.stringify({
     ok: true,
-    models: [{ id: "m1", label: "模型一", category: "text", costMultiplier: 1 }],
+    models: [
+      { id: "m1", label: "模型一", category: "text", costMultiplier: 1 },
+      { id: "m1", label: "模型一", category: "lyrics", costMultiplier: 1 },
+      { id: "m2", label: "模型二", category: "music", costMultiplier: 2 },
+    ],
   }), { status: 200 })
   const models = await loadModels("tok", mockFetch)
   assert.ok(models.m1)
-  assert.equal(models.m1.name, "模型一")
+  assert.equal(models.m1.name, "模型一 [对话/作词]", "跨 category 的 id 展示名带分类标注")
+  assert.deepEqual(models.m1.categories, ["text", "lyrics"])
+  assert.equal(models.m1.context, 1048576, "上下文用实测 1048576 兜底")
+  assert.equal(models.m2.name, "模型二 [作曲]")
 })
 
 // ─── 工厂契约 ───────────────────────────────────────────────────────────────
@@ -208,5 +218,6 @@ test("config: 声明 provider 与模型", async () => {
   const cfg = { provider: {} }
   p.config(cfg)
   assert.ok(cfg.provider.musicbuddy)
-  assert.ok(cfg.provider.musicbuddy.models["musicbuddy-auto"])
+  assert.ok(cfg.provider.musicbuddy.models["ds-v4.1-flash-official"], "默认模型用平台目录真实存在的 id")
+  assert.ok(!cfg.provider.musicbuddy.models["musicbuddy-auto"], "不再暴露不存在的 auto 模型")
 })

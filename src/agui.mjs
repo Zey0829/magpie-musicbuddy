@@ -2,7 +2,7 @@
 // 依据 evidence/agui-protocol.md（前端源码字面量逆向）
 import { randomUUID, createHash } from "node:crypto"
 import {
-  PROVIDER, API_BASE, AGUI_BASE, CLIENT_VERSION,
+  PROVIDER, API_BASE, AGUI_BASE, CLIENT_VERSION, DEFAULT_MODEL,
   P_MODELS, P_SESSION_CREATE, P_CHAT, P_RUN_STREAM,
 } from "./constants.mjs"
 import { mbHeaders, parseMb } from "./credential.mjs"
@@ -24,18 +24,33 @@ export async function loadModels(token, fetchImpl = fetch) {
     throw e
   }
   if (!ok || !Array.isArray(doc?.models)) throw new Error(`模型目录异常（code ${code}）`)
+  // 实测 2026-12-08：15 条 / 10 唯一 id；同一个 id 会同时出现在 text 与 lyrics
+  // 两个 category（单价相同、用途不同）。按 id 分组收集分类，展示名带分类避免挑错。
+  const catsById = {}
+  for (const m of doc.models) {
+    if (!m?.id) continue
+    ;(catsById[m.id] ??= new Set()).add(m.category || "")
+  }
+  const CAT_LABEL = { music: "作曲", text: "对话", lyrics: "作词" }
   const models = {}
   for (const m of doc.models) {
     if (!m?.id) continue
+    const cats = [...(catsById[m.id] ?? [])].filter(Boolean)
+    const tag = cats.map((c) => CAT_LABEL[c] || c).join("/")
+    const base = m.label || m.id
+    // metrics 实测是 [{label,value}] 文字标签，读不到数字窗口；上下文用实测 SSE 自报值兜底
+    const contextNum = Number(m.metrics?.contextWindow ?? m.metrics?.context ?? 0) || 1048576
     models[m.id] = {
       id: m.id,
-      name: m.label || m.id,
-      context: Number(m.metrics?.contextWindow ?? m.metrics?.context ?? 128000),
+      name: tag ? `${base} [${tag}]` : base,
+      context: contextNum,
       maxTokens: Number(m.metrics?.maxOutput ?? 32768),
       // 附加展示字段（magpie 忽略未知字段）
       category: m.category || "",
+      categories: cats,
       availability: m.availability,
       costMultiplier: m.costMultiplier,
+      isDefault: m.isDefault,
       description: m.description || m.description_detail || "",
     }
   }
@@ -84,7 +99,7 @@ export function openaiToAgui(body, threadId, modelId) {
   ).join("\n")
 
   const state = {
-    model_id: modelId || body?.model || "musicbuddy-auto",
+    model_id: modelId || body?.model || DEFAULT_MODEL,
     model_selection: {},   // category key 未确定，交给服务端按 model_id 决策（待登录态抓包补）
   }
   if (systemText) state.system_prompt = systemText
@@ -148,10 +163,17 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
     async start(controller) {
       let finished = false
       let sawContent = false
+      // 实测 2026-12-08：CUSTOM:context_usage_updated 带 usedInputTokens（真值），
+      // 上游不提供输出侧 token 数。用它填 OpenAI usage.prompt_tokens，不再写死 0。
+      let promptTokens = 0
       try {
         for await (const ev of parseAguiSSE(upstream.body)) {
           const t = ev?.type
-          if (t === "TEXT_MESSAGE_CONTENT" && typeof ev.delta === "string") {
+          if (t === "CUSTOM" && ev.name === "context_usage_updated") {
+            const v = ev.value ?? ev
+            const n = Number(v.usedInputTokens ?? v.inputTokens ?? 0)
+            if (Number.isFinite(n) && n > 0) promptTokens = n
+          } else if (t === "TEXT_MESSAGE_CONTENT" && typeof ev.delta === "string") {
             sawContent = true
             controller.enqueue(enc.encode(sseFrame(chunk(id, model, { content: ev.delta }))))
           } else if (t === "REASONING_MESSAGE_CONTENT" && typeof ev.delta === "string") {
@@ -164,7 +186,7 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
             finished = true
             break
           } else if (t === "RUN_FINISHED") {
-            const usage = wantUsage ? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } : null
+            const usage = wantUsage ? { prompt_tokens: promptTokens, completion_tokens: 0, total_tokens: promptTokens } : null
             controller.enqueue(enc.encode(sseFrame(chunk(id, model, {}, "stop", usage))))
             finished = true
             break
@@ -173,7 +195,7 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
         }
         if (!finished) {
           controller.enqueue(enc.encode(sseFrame(chunk(id, model, {}, "stop",
-            wantUsage ? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } : null))))
+            wantUsage ? { prompt_tokens: promptTokens, completion_tokens: 0, total_tokens: promptTokens } : null))))
         }
         controller.enqueue(enc.encode("data: [DONE]\n\n"))
       } catch (e) {
