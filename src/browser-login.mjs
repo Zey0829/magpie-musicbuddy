@@ -150,19 +150,20 @@ export async function cdpToken(pageWsUrl) {
         const t = localStorage.getItem('musicBuddyHeaderToken')
           || localStorage.getItem('tme-header-token')
           || '';
-        // issue #3：前端把 {token, accountId} 存在这个 key，AG-UI/points 端点要 X-Account-Id
         let accountId = '';
         try {
-          const raw = localStorage.getItem('musicBuddyHeaderToken:account') || '';
-          const a = JSON.parse(raw);
-          accountId = String(a.accountId ?? a.id ?? a.uid ?? '').replace(/\\D/g, '');
+          const raw = localStorage.getItem('musicBuddyHeaderToken:account');
+          if (raw) {
+            const o = JSON.parse(raw);
+            if (o && Number.isSafeInteger(o.accountId) && o.accountId > 0 && (!o.token || o.token === t)) accountId = String(o.accountId);
+          }
         } catch (e) {}
         return { token: String(t || ''), accountId, href: location.href };
       } catch (e) { return { token: '', accountId: '', href: location.href, error: String(e) } }
     })()`
     const r = await cdpSend(ws, 1, "Runtime.evaluate", { expression: expr, returnByValue: true })
     const v = r?.result?.value ?? {}
-    return { token: String(v.token ?? "").trim(), accountId: String(v.accountId ?? "").replace(/\D/g, ""), href: String(v.href ?? "") }
+    return { token: String(v.token ?? "").trim(), accountId: String(v.accountId ?? "").trim(), href: String(v.href ?? "") }
   } finally {
     try { ws.close() } catch {}
   }
@@ -217,8 +218,19 @@ export async function browserTokenLogin({ url, timeoutMs, signal, browser, onCap
   ], { stdio: "ignore", windowsHide: false, env: cleanEnv })
 
   const cleanup = () => {
-    try { child.kill() } catch {}
-    try { rmSync(profile, { recursive: true, force: true }) } catch {}
+    if (process.platform === "win32") {
+      // child.kill() 在 Windows 只结束启动器；Chromium 的主进程与渲染进程会活下来，
+      // 占住 profile 目录 → Temp 里每次登录残留一个删不掉的目录。/T 连进程树一起结束。
+      try {
+        execFileSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+          stdio: "ignore", windowsHide: true, timeout: 10_000,
+        })
+      } catch {}
+    } else {
+      try { child.kill("SIGKILL") } catch {}
+    }
+    // Chromium 释放 profile 有几十毫秒延迟；rmSync 自带重试，不必自己写循环
+    try { rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) } catch {}
   }
   const deadline = Date.now() + effectiveMs
   try {
@@ -240,10 +252,10 @@ export async function browserTokenLogin({ url, timeoutMs, signal, browser, onCap
     let lastError = ""
     while (Date.now() < deadline) {
       if (signal?.aborted) throw new Error("登录已取消")
-      const { token, href } = await cdpToken(pageWs).catch((e) => ({ token: "", href: "", err: e }))
+      const { token, accountId, href } = await cdpToken(pageWs).catch((e) => ({ token: "", accountId: "", href: "", err: e }))
       if (token) {
         await cdpBanner(pageWs, "已捕获登录态，正在验证并导入…", "info")
-        const r = await onCapture?.({ token, href })
+        const r = await onCapture?.({ token, accountId, href })
         if (r?.done) {
           await cdpBanner(pageWs, "导入成功，窗口即将自动关闭。", "ok")
           return { result: r.result }

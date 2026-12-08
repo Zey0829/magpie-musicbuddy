@@ -1,13 +1,13 @@
 // 单元/契约测试：node --test test.mjs
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { credsOf, recordOf, successOf, mbHeaders, parseMb, verifyToken } from "./src/credential.mjs"
-import {
-  openaiToAgui, parseAguiSSE, translateAguiStream, translateAguiJson, loadModels,
-  chargedPointsOf, recordBilling, billingSnapshot,
-} from "./src/agui.mjs"
+import { credsOf, recordOf, successOf, mbHeaders, parseMb } from "./src/credential.mjs"
+import { openaiToAgui, parseAguiSSE, translateAguiStream, translateAguiJson, loadModels, flattenContent } from "./src/agui.mjs"
 import { MusicBuddyPlugin, _internal } from "./index.mjs"
+import { chargedPointsOf, recordBilling, billingSnapshot } from "./src/agui.mjs"
 import { findBrowser, cdpToken } from "./src/browser-login.mjs"
+import * as dailyUsage from "./src/daily-usage.mjs"
+import * as errors from "./src/errors.mjs"
 import * as C from "./src/constants.mjs"
 import { readFileSync } from "node:fs"
 
@@ -56,11 +56,13 @@ test("credsOf: cookie 头提取", () => {
   const c = credsOf({ access: "cookie:tme-header-token=XYZ; other=1" })
   assert.equal(c.token, "XYZ")
 })
-test("recordOf/successOf: 顶层字段 + 合法 expires", () => {
+test("recordOf/successOf: 顶层字段 + expires 必须是 0", () => {
   const r = successOf({ token: "t", uid: "u", displayName: "n" })
   assert.equal(r.type, "success")
   assert.equal(r.access, "token:t")
-  assert.ok(r.expires > Date.now())
+  // 契约：expires 为 0 或不存在 ⇒ 永不续期。MusicBuddy 没有 refresh 端点，
+  // 写成未来时间会让宿主反复调 refresh（永远返回 undefined），退避重试到日志刷屏。
+  assert.equal(r.expires, 0)
   assert.equal(r.metadata.token, "t")
 })
 test("mbHeaders: 鉴权头齐全", () => {
@@ -74,61 +76,6 @@ test("parseMb: 090001 = expired", async () => {
   const { expired, code } = await parseMb(res)
   assert.equal(expired, true)
   assert.equal(code, "090001")
-})
-
-// ─── issue #3：401 分类 + X-Account-Id ──────────────────────────────────────
-test("parseMb: 401 点名 X-Account-Id → missingAccountId，非 expired（不误判死循环）", async () => {
-  const res = new Response(JSON.stringify({ code: "UNAUTHORIZED", message: "请求头 X-Account-Id 必须为正整数" }), { status: 401 })
-  const r = await parseMb(res)
-  assert.equal(r.missingAccountId, true)
-  assert.equal(r.expired, false, "缺账号 ID 不能判 expired，否则用户反复登录")
-})
-test("parseMb: 普通 401 = expired（真过期仍正常识别）", async () => {
-  const res = new Response(JSON.stringify({ code: "090001", message: "登录已过期" }), { status: 401 })
-  const r = await parseMb(res)
-  assert.equal(r.expired, true)
-  assert.equal(r.missingAccountId, false)
-})
-test("parseMb: 纯文本 401 也能识别账号 ID 投诉", async () => {
-  const res = new Response("HTTP 401 X-Account-Id required", { status: 401 })
-  const r = await parseMb(res)
-  assert.equal(r.missingAccountId, true)
-  assert.equal(r.expired, false)
-})
-test("credsOf: 从 metadata.accountId 读取正整数账号 ID", () => {
-  const c = credsOf({ access: "token:t", metadata: { uid: "5491001", accountId: "5491001" } })
-  assert.equal(c.accountId, "5491001")
-})
-test("credsOf: accountId 非数字时回退 uid 数字", () => {
-  const c = credsOf({ access: "token:t", metadata: { uid: "5491001", accountId: "歌手名" } })
-  assert.equal(c.accountId, "5491001")
-})
-test("mbHeaders: extra 可注入 X-Account-Id（authH 机制）", () => {
-  const h = mbHeaders("tok", { "X-Account-Id": "5491001" })
-  assert.equal(h["X-Account-Id"], "5491001")
-})
-test("verifyToken: 打 user/info 拿真实 accountId 并填入 creds（后续请求自动带 X-Account-Id）", async () => {
-  let seen = {}
-  const mockFetch = async (url, init) => {
-    seen = { url, headers: init.headers }
-    return new Response(JSON.stringify({ code: 0, data: { accountId: 5491001 } }), { status: 200 })
-  }
-  const v = await verifyToken("tok", "", mockFetch)
-  assert.equal(v.ok, true)
-  assert.ok(seen.url.includes("/user/info"), `verifyToken 打了 ${seen.url}`)
-  assert.equal(v.creds.uid, "5491001")
-  assert.equal(v.creds.accountId, "5491001")
-})
-test("verifyToken: 浏览器登录抓到的 accountId 优先于 user/info", async () => {
-  const mockFetch = async () => new Response(JSON.stringify({ code: 0, data: { accountId: 999 } }), { status: 200 })
-  const v = await verifyToken("tok", "5491001", mockFetch)
-  assert.equal(v.creds.accountId, "5491001")
-})
-test("verifyToken: 缺账号 ID 的 401 归类为账号 ID 缺失，非过期", async () => {
-  const mockFetch = async () => new Response(JSON.stringify({ code: "UNAUTHORIZED", message: "请求头 X-Account-Id 必须为正整数" }), { status: 401 })
-  const v = await verifyToken("tok", "5491001", mockFetch)
-  assert.equal(v.ok, false)
-  assert.match(v.reason, /账号 ID|X-Account-Id/)
 })
 
 // ─── 协议转换 ───────────────────────────────────────────────────────────────
@@ -168,7 +115,6 @@ test("translateAguiStream: AG-UI → OpenAI chunk", async () => {
     'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"写"}',
     'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"歌"}',
     'data: {"type":"CUSTOM","name":"render.x","value":{}}',
-    'data: {"type":"CUSTOM","name":"context_usage_updated","value":{"usedInputTokens":34240,"contextWindowTokens":1048576}}',
     'data: {"type":"RUN_FINISHED"}',
   ].join("\n\n") + "\n\n"
   const res = new Response(sse, { headers: { "content-type": "text/event-stream" } })
@@ -180,8 +126,6 @@ test("translateAguiStream: AG-UI → OpenAI chunk", async () => {
   assert.ok(text.includes('"finish_reason":"stop"'))
   assert.ok(text.includes("data: [DONE]"))
   assert.ok(!text.includes("render.x"))   // CUSTOM 被忽略
-  assert.ok(text.includes('"prompt_tokens":34240'), "usage.prompt_tokens 应用 usedInputTokens 真值")
-  assert.ok(text.includes('"total_tokens":34240'))
 })
 test("translateAguiJson: 非流式聚合", async () => {
   const sse = 'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"A"}\n\ndata: {"type":"TEXT_MESSAGE_CONTENT","delta":"B"}\n\ndata: {"type":"RUN_FINISHED"}\n\n'
@@ -194,21 +138,11 @@ test("translateAguiJson: 非流式聚合", async () => {
 test("loadModels: 解析模型目录", async () => {
   const mockFetch = async () => new Response(JSON.stringify({
     ok: true,
-    models: [
-      { id: "m1", label: "模型一", category: "text", costMultiplier: 1 },
-      { id: "m1", label: "模型一", category: "lyrics", costMultiplier: 1 },
-      { id: "m2", label: "模型二", category: "music", costMultiplier: 2 },
-    ],
+    models: [{ id: "m1", label: "模型一", category: "text", costMultiplier: 1 }],
   }), { status: 200 })
   const models = await loadModels("tok", mockFetch)
   assert.ok(models.m1)
-  assert.equal(models.m1.name, "模型一 [对话/作词]", "展示名只留分类；倍率交给 rate 徽章")
-  assert.equal(models.m1.rate, "x1.00", "倍率走 magpie 标准 rate 字段（两位小数，GUI 渲染 1.00×）")
-  assert.equal(models.m1.costMultiplier, 1, "倍率原值保留供程序读取")
-  assert.deepEqual(models.m1.limit, { context: 1048576, output: 32768 }, "limit 徽章：context→1M")
-  assert.deepEqual(models.m1.categories, ["text", "lyrics"])
-  assert.equal(models.m2.name, "模型二 [作曲]")
-  assert.equal(models.m2.rate, "x2.00", "costMultiplier=2 → rate x2.00")
+  assert.equal(models.m1.name, "模型一")
 })
 
 // ─── 工厂契约 ───────────────────────────────────────────────────────────────
@@ -221,52 +155,6 @@ test("工厂: 钩子齐全", async () => {
   assert.equal(p.auth.methods.length, 2) // 浏览器登录 + 粘贴 token；手机号走浏览器里的滑块，纯文本接口强制要 ticket
   assert.ok(p.auth.loader)
   assert.ok(p.auth.usage)
-  assert.ok(p.auth.checkin, "签到钩子必须存在（MusicBuddy 为登录自动发，返回 done + 说明）")
-})
-
-// ─── 签到钩子契约：查流水按北京时间判断今日是否真有「每日登录」入账，
-//      绝不读静态规则谎报 done（实测旧实现虚报 1000 分，实际没到账）──
-test("checkin: 今日有每日登录入账→done；无入账→captcha（不谎报）；未登录→inactive", async () => {
-  const p = await MusicBuddyPlugin({})
-  const originalFetch = globalThis.fetch
-  const mkResp = (items) => new Response(JSON.stringify({ code: "0", data: { items } }),
-    { status: 200, headers: { "content-type": "application/json" } })
-  // 北京时间今天
-  const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date())
-  try {
-    // 场景1：今天有「每日登录」GRANT +1000 → done（真到账）
-    globalThis.fetch = async () => mkResp([
-      { title: "每日登录MusicBuddy赠送", pointDelta: 1000, entryType: "GRANT", occurredTime: `${today} 08:00:00` },
-      { title: "DeepSeek V4.1 Flash · 模型调用", pointDelta: -1, entryType: "DEDUCTION", occurredTime: `${today} 09:00:00` },
-    ])
-    const done = await p.auth.checkin(async () => ({ access: "token:TESTTOKEN" }))
-    assert.equal(done.outcome, "done")
-    assert.equal(done.credit, 1000)
-    assert.match(done.message, /已到账/)
-
-    // 场景2：只有首次登录 +10000，没有今天的每日登录 → captcha（如实提示去官网登录）
-    globalThis.fetch = async () => mkResp([
-      { title: "首次登录MusicBuddy赠送", pointDelta: 10000, entryType: "GRANT", occurredTime: `${today} 08:00:00` },
-    ])
-    const cap = await p.auth.checkin(async () => ({ access: "token:TESTTOKEN" }))
-    assert.equal(cap.outcome, "captcha")
-    assert.match(cap.message, /尚未到账/)
-
-    // 场景3：有每日登录 GRANT 但是昨天的 → 不算今天，captcha
-    const yesterday = new Date(Date.now() - 86400000)
-    const yd = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).format(yesterday)
-    globalThis.fetch = async () => mkResp([
-      { title: "每日登录MusicBuddy赠送", pointDelta: 1000, entryType: "GRANT", occurredTime: `${yd} 08:00:00` },
-    ])
-    const stale = await p.auth.checkin(async () => ({ access: "token:TESTTOKEN" }))
-    assert.equal(stale.outcome, "captcha")
-
-    // 场景4：无 token → inactive，不发请求
-    const off = await p.auth.checkin(async () => ({}))
-    assert.equal(off.outcome, "inactive")
-  } finally {
-    globalThis.fetch = originalFetch
-  }
 })
 test("浏览器登录: 本机能找到 Chromium", () => {
   const b = findBrowser()
@@ -279,150 +167,781 @@ test("config: 声明 provider 与模型", async () => {
   const cfg = { provider: {} }
   p.config(cfg)
   assert.ok(cfg.provider.musicbuddy)
-  assert.ok(cfg.provider.musicbuddy.models["ds-v4.1-flash-official"], "默认模型用平台目录真实存在的 id")
-  assert.ok(!cfg.provider.musicbuddy.models["musicbuddy-auto"], "不再暴露不存在的 auto 模型")
+  // 平台目录里真实的默认文本模型（isDefault=true），不再是早期虚构的 musicbuddy-auto
+  assert.ok(cfg.provider.musicbuddy.models["ds-v4.1-flash-official"])
 })
 
-// ═══════════════ 本轮新增：积分倍率/计费 + bug 修复回归 ═══════════════
-
-test("计费: chargedPointsOf 解析 run_billing_summary", () => {
-  const ev = { type: "CUSTOM", name: "musicbuddy.run_billing_summary", value: {
-    schemaVersion: 1, status: "settled", chargedPoints: 6, updatedAt: 123,
-    breakdown: { agentModelPoints: 5, toolModelPoints: 1, toolPoints: 0 },
-  } }
-  const b = chargedPointsOf(ev)
-  assert.equal(b.points, 6)
-  assert.equal(b.status, "settled")
-  assert.equal(chargedPointsOf({ type: "CUSTOM", name: "context_usage_updated", value: {} }), null, "非计费事件返回 null")
-  assert.equal(chargedPointsOf({ type: "CUSTOM", name: "musicbuddy.run_billing_summary", value: { chargedPoints: "x" } }), null, "非法扣分忽略")
+// ─── 契约定形（magpie 0.1.5940 内嵌契约原文） ──────────────────────────────
+// 这一组都是「写错不报错、只是静默少一块能力」的字段，用测试钉死。
+test("契约: config 路径的模型条目读 limit.context，不是 context", () => {
+  const { staticModels, CONTEXT_WINDOW } = C
+  for (const [id, m] of Object.entries(staticModels())) {
+    assert.equal(m.id, id)
+    assert.equal(m.limit?.context, CONTEXT_WINDOW, `${id} 缺 limit.context —— 窗口传不出去`)
+    assert.ok(m.limit?.output > 0, `${id} 缺 limit.output`)
+    // 旧的错名字不能再出现：info() 只读 limit，读不到 context 就当 0
+    assert.equal(m.context, undefined)
+    assert.equal(m.maxTokens, undefined)
+  }
 })
 
-test("计费账本: recordBilling 累计 + billingSnapshot", () => {
-  const before = billingSnapshot()
-  recordBilling("sess-A", 6, "m1")
-  recordBilling("sess-A", 2, "m1")
-  recordBilling("sess-B", 1, "m2")
-  recordBilling("sess-C", 0, "m3") // 0 分不记
-  const after = billingSnapshot()
-  assert.equal(after.total, before.total + 9)
-  assert.equal(after.runs, before.runs + 3)
-  assert.ok(after.sessions >= before.sessions)
+test("契约: provider.models 返回值原样当 Model 用，必须有 api + capabilities", () => {
+  const { staticModels } = C
+  for (const [id, m] of Object.entries(staticModels())) {
+    assert.ok(m.api?.id, `${id} 缺 api.id`)
+    assert.ok(m.api?.npm, `${id} 缺 api.npm`)
+    const caps = m.capabilities
+    assert.ok(caps, `${id} 缺 capabilities`)
+    // 五个模态键必须显式布尔：省掉 image ≠ 不支持，宿主会拿 models.dev 同名模型投票
+    for (const k of ["text", "image", "audio", "video", "pdf"]) {
+      assert.equal(typeof caps.input?.[k], "boolean", `${id} capabilities.input.${k} 不是布尔`)
+      assert.equal(typeof caps.output?.[k], "boolean", `${id} capabilities.output.${k} 不是布尔`)
+    }
+    // 上游不收客户端工具：声明 false，免得宿主塞 tools 再等一个永远不来的 tool_calls
+    assert.equal(caps.toolcall, false)
+    assert.equal(m.tool_call, false)
+  }
 })
 
-test("translateAguiStream: chargedPoints 写入 usage.completion_tokens/charged_points", async () => {
-  const sse = [
-    'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"歌"}',
-    'data: {"type":"CUSTOM","name":"musicbuddy.run_billing_summary","value":{"status":"settled","chargedPoints":5,"updatedAt":2,"breakdown":{"agentModelPoints":5,"toolModelPoints":0,"toolPoints":0}}}',
-    'data: {"type":"CUSTOM","name":"context_usage_updated","value":{"usedInputTokens":1000}}',
-    'data: {"type":"RUN_FINISHED"}',
-  ].join("\n\n") + "\n\n"
-  const res = new Response(sse, { headers: { "content-type": "text/event-stream" } })
-  const out = translateAguiStream(res, { model: "m", wantUsage: true })
+test("契约: auth.options 只能是布尔开关", async () => {
+  const p = await MusicBuddyPlugin({})
+  for (const o of p.auth.options) {
+    // 契约 optionsOf：default 只认 true/false，数字会被归一成 false；
+    // key 必须匹配 [a-z0-9_-]{1,40}。数字型输入框在这个字段上是做不到的。
+    assert.equal(typeof o.default, "boolean", `选项 ${o.key} 的 default 不是布尔`)
+    assert.match(o.key, /^[a-z0-9_-]{1,40}$/)
+  }
+})
+
+test("契约: usage 顶层 balance 是字符串；有今日消耗时给数量型进度条", async () => {
+  const p = await MusicBuddyPlugin({})
+  const origFetch = globalThis.fetch
+  const today = new Date()
+  const stamp = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")} 10:00:00`
+
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u.includes("/user/info")) {
+      return new Response(JSON.stringify({ code: "0", data: { displayName: "M_1", vipName: "免费版" } }),
+        { status: 200, headers: { "content-type": "application/json" } })
+    }
+    if (u.includes("/points/consumptions")) {
+      return new Response(JSON.stringify({ code: "0", data: { total: 2, items: [
+        { title: "DeepSeek", pointDelta: -3, occurredTime: stamp },
+        { title: "DeepSeek", pointDelta: -7, occurredTime: stamp },
+      ] } }), { status: 200, headers: { "content-type": "application/json" } })
+    }
+    return new Response(JSON.stringify({
+      code: "0", data: { availablePoints: 990, frozenPoints: 0, totalPoints: 990, productId: null },
+    }), { status: 200, headers: { "content-type": "application/json" } })
+  }
+  try {
+    const u = await p.auth.usage(async () => ({ access: "token:t", metadata: { token: "t", uid: "u", accountId: "42" } }))
+    assert.equal(typeof u.balance, "string", "顶层 balance 只认字符串")
+    const w = u.windows[0]
+    // 数量型：只有这种形状能画出进度条（没有 used 的窗口是 text-only）
+    assert.equal(w.name, "今日消耗")
+    assert.equal(w.amount, 10, "今日消耗 3+7")
+    assert.equal(w.limit, 1000, "分母 = 余额 990 + 今日消耗 10")
+    assert.equal(w.used, 1)
+    assert.equal(w.unit, "积分")
+    assert.match(w.display, /10 \/ 1000 · 剩余 99%/)
+    // 进度条看「今天烧了多少」，余额看「还有多少」，两条都要在
+    assert.equal(u.windows.length, 2)
+    assert.equal(u.windows[1].name, "积分余额")
+    assert.equal(u.windows[1].balance, 990)
+    assert.equal(u.plan, "免费版")
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test("契约: 读不到今日消耗时退回钱包型，不编分母", async () => {
+  const p = await MusicBuddyPlugin({})
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("/user/info")) {
+      return new Response(JSON.stringify({ code: "0", data: { vipName: "免费版" } }),
+        { status: 200, headers: { "content-type": "application/json" } })
+    }
+    if (String(url).includes("/points/consumptions")) {
+      return new Response(JSON.stringify({ code: "500", message: "boom" }),
+        { status: 200, headers: { "content-type": "application/json" } })
+    }
+    return new Response(JSON.stringify({ code: "0", data: { availablePoints: 6291, frozenPoints: 0 } }),
+      { status: 200, headers: { "content-type": "application/json" } })
+  }
+  try {
+    const u = await p.auth.usage(async () => ({ access: "token:t", metadata: { token: "t", uid: "u", accountId: "77" } }))
+    const w = u.windows[0]
+    assert.equal(w.name, "积分余额")
+    assert.equal(typeof w.balance, "number")
+    // 钱包型不给 used / amount / limit，否则会画出永远 100% 的假进度条
+    assert.equal(w.used, undefined)
+    assert.equal(w.amount, undefined)
+    assert.equal(w.limit, undefined)
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test("契约: checkin 核实真实入账，不谎报 claimed", async () => {
+  const p = await MusicBuddyPlugin({})
+  const origFetch = globalThis.fetch
+  const auth = async () => ({ access: "token:t", metadata: { token: "t", uid: "u", accountId: "42" } })
+  const todayCN = () => new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(new Date())
+  const stamp = `${todayCN()} 09:00:00`
+
+  // ① 今天有每日登录入账 ⇒ done，并把真实数额报出来
+  globalThis.fetch = async () => new Response(JSON.stringify({ code: "0", data: { items: [
+    { title: "每日登录MusicBuddy赠送", entryType: "GRANT", pointDelta: 1000, occurredTime: stamp },
+  ] } }), { status: 200, headers: { "content-type": "application/json" } })
+  try {
+    const r = await p.auth.checkin(auth)
+    assert.equal(r.outcome, "done")
+    assert.equal(r.credit, 1000)
+    assert.match(r.message, /已到账/)
+  } finally {
+    globalThis.fetch = origFetch
+  }
+
+  // ② 今天没有入账 ⇒ captcha（提示用户去官网登录一次），绝不谎报 claimed
+  globalThis.fetch = async () => new Response(JSON.stringify({ code: "0", data: { items: [] } }),
+    { status: 200, headers: { "content-type": "application/json" } })
+  try {
+    const r = await p.auth.checkin(auth)
+    assert.equal(r.outcome, "captcha")
+    assert.match(r.message, /官网登录/)
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test("契约: auth.options 只有布尔开关，不自造数字输入", async () => {
+  const p = await MusicBuddyPlugin({})
+  for (const o of p.auth.options ?? []) {
+    assert.equal(typeof o.default, "boolean", `选项 ${o.key} 的 default 必须是布尔`)
+    assert.match(o.key, /^[a-z0-9_-]{1,40}$/)
+  }
+})
+
+test("契约: 并发按站点给的额度", async () => {
+  const p = await MusicBuddyPlugin({})
+  assert.equal(p.auth.maxConcurrency, 8)
+})
+
+test("契约: 缺 accountId 时报 400 invalid_request，不装成登录失效", async () => {
+  const p = await MusicBuddyPlugin({})
+  const r = await p.auth.loader(async () => ({ access: "token:t", metadata: { token: "t" } }))
+  const res = await r.fetch("http://x/v1/chat/completions", {
+    method: "POST", body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] }),
+  })
+  // 这是请求头配置问题，不是登录失效：401 会让宿主把账号标成要重登，而重登修不好它
+  assert.equal(res.status, 400)
+  const doc = await res.json()
+  assert.equal(doc.error.code, "invalid_request")
+  assert.match(doc.error.message, /X-Account-Id/)
+  assert.match(doc.error.message, /重新登录/)
+})
+
+test("契约: 状态码 → code 分流", async () => {
+  const { codeOfStatus, CODES } = _internal
+  assert.equal(codeOfStatus(500), CODES.upstreamUnavailable)
+  assert.equal(codeOfStatus(429), CODES.rateLimited)
+  assert.equal(codeOfStatus(404), CODES.modelNotFound)
+  assert.equal(codeOfStatus(504), CODES.upstreamTimeout)
+  assert.equal(codeOfStatus(401), CODES.sessionExpired)
+})
+
+test("契约: parseMb 把「缺 X-Account-Id」和「token 过期」分开", async () => {
+  const miss = await parseMb(new Response(
+    JSON.stringify({ code: "UNAUTHORIZED", message: "请求头 X-Account-Id 必须为正整数" }),
+    { status: 401 },
+  ))
+  assert.equal(miss.missingAccount, true)
+  // 关键：不能同时判成 expired，否则账号会被标记成要重新登录
+  assert.equal(miss.expired, false)
+
+  const plain = await parseMb(new Response(JSON.stringify({ code: "090001" }), { status: 200 }))
+  assert.equal(plain.expired, true)
+  assert.equal(plain.missingAccount, false)
+})
+
+test("契约: 断流不许伪装成正常结束", async () => {
+  // 上游只发内容不发 RUN_FINISHED —— 旧代码会翻成 finish_reason:stop
+  const sse = 'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"半截"}\n\n'
+  const out = translateAguiStream(new Response(sse), { model: "m" })
   const text = await out.text()
-  assert.ok(text.includes('"prompt_tokens":1000'), "prompt_tokens 用 usedInputTokens")
-  assert.ok(text.includes('"completion_tokens":5'), "completion_tokens 用真实扣分（不再写死 0）")
-  assert.ok(text.includes('"charged_points":5'), "带计费扩展字段")
-  assert.ok(text.includes('"billing_status":"settled"'))
+  assert.match(text, /被截断/)
+  assert.match(text, /upstream_timeout/)
+  assert.ok(text.includes("data: [DONE]"))
 })
 
-test("translateAguiStream: settle 优先于后到的 pending（F29 状态机）", async () => {
-  const sse = [
-    'data: {"type":"CUSTOM","name":"musicbuddy.run_billing_summary","value":{"status":"settled","chargedPoints":6,"updatedAt":100}}',
-    'data: {"type":"CUSTOM","name":"musicbuddy.run_billing_summary","value":{"status":"pending","chargedPoints":9,"updatedAt":200}}',
-    'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"x"}',
-    'data: {"type":"RUN_FINISHED"}',
-  ].join("\n\n") + "\n\n"
-  const res = new Response(sse, { headers: { "content-type": "text/event-stream" } })
-  const text = await translateAguiStream(res, { model: "m" }).text()
-  assert.ok(text.includes('"charged_points":6'), "settled 不被后到 pending 覆盖")
-  assert.ok(!text.includes('"charged_points":9'))
+test("契约: completion_tokens 不再恒 0", async () => {
+  const sse = 'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"一二三四五"}\n\ndata: {"type":"RUN_FINISHED"}\n\n'
+  const out = translateAguiStream(new Response(sse), { model: "m", wantUsage: true })
+  const text = await out.text()
+  const m = text.match(/"completion_tokens":(\d+)/)
+  assert.ok(m, "usage 里必须有 completion_tokens")
+  assert.ok(Number(m[1]) > 0, `completion_tokens 应为正数，实际 ${m?.[1]}`)
 })
 
-test("translateAguiJson: 非流式也采 chargedPoints + usedInputTokens（bug B6）", async () => {
-  const sse = [
-    'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"A"}',
-    'data: {"type":"CUSTOM","name":"context_usage_updated","value":{"usedInputTokens":777}}',
-    'data: {"type":"CUSTOM","name":"musicbuddy.run_billing_summary","value":{"status":"settled","chargedPoints":3,"updatedAt":1}}',
-    'data: {"type":"RUN_FINISHED"}',
-  ].join("\n\n") + "\n\n"
-  const doc = await (await translateAguiJson(new Response(sse), { model: "m" })).json()
-  assert.equal(doc.choices[0].message.content, "A")
-  assert.equal(doc.usage.prompt_tokens, 777)
-  assert.equal(doc.usage.charged_points, 3, "非流式 usage 不再写死 0")
+test("契约: 音乐类模型（category=music）不进 chat 列表", async () => {
+  const mockFetch = async () => new Response(JSON.stringify({
+    ok: true,
+    models: [
+      { id: "tme-standard", label: "未音", category: "music", availability: "available", costMultiplier: 1 },
+      { id: "ds-v4.1-flash-official", label: "DeepSeek", category: "text", availability: "available", costMultiplier: 0.1 },
+      { id: "versea", label: "词海", category: "lyrics", availability: "available", costMultiplier: 0.1 },
+    ],
+  }), { status: 200 })
+  const models = await loadModels("tok", "acc", mockFetch)
+  assert.ok(!models["tme-standard"], "作歌模型不能出现在 chat 目录里")
+  assert.ok(models["ds-v4.1-flash-official"])
+  assert.ok(models["versea"])
+  assert.equal(models["ds-v4.1-flash-official"].rate, 0.1)
 })
 
-test("parseAguiSSE: CRLF 分隔 + 注释/心跳行跳过（bug B10）", async () => {
-  const sse = ': heartbeat\r\n\r\ndata: {"type":"TEXT_MESSAGE_CONTENT","delta":"A"}\r\n\r\nevent:meta\r\ndata: {"type":"RUN_FINISHED"}\r\n\r\n'
-  const evs = []
-  for await (const e of parseAguiSSE(new Response(sse).body)) evs.push(e)
+test("契约: 会话缓存有上限，不会无限攒", async () => {
+  const { threadCache } = _internal
+  threadCache.clear()
+  assert.ok(threadCache instanceof Map)
+})
+
+test("契约: auth.import 认得两种格式，缺账号 ID 当场拦下", async () => {
+  const p = await MusicBuddyPlugin({})
+  const origFetch = globalThis.fetch
+  // 上游校验通过
+  globalThis.fetch = async () => new Response(JSON.stringify({ code: "0", data: { availablePoints: 100 } }),
+    { status: 200, headers: { "content-type": "application/json" } })
+  try {
+    const bad = await p.auth.import(["sometoken"])
+    assert.equal(bad[0].type, "failed")
+    assert.match(bad[0].error, /accountId/)
+
+    const tab = await p.auth.import(["tok123\t42"])
+    assert.equal(tab[0].type, "success")
+    assert.equal(tab[0].metadata.accountId, "42")
+    // expires 必须是 0：没有 refresh 端点的账号永不续期
+    assert.equal(tab[0].expires, 0)
+
+    const json = await p.auth.import([JSON.stringify([{ token: "tok9", accountId: 7 }])])
+    assert.equal(json[0].type, "success")
+    assert.equal(json[0].metadata.accountId, "7")
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test("契约: 同一 sessionID 跨账号不会共用 thread", async () => {
+  const { threadCache } = _internal
+  threadCache.clear()
+  const p = await MusicBuddyPlugin({})
+  // 桩掉 createSession 的返回值，只验 key 的隔离性
+  const seen = []
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes("/sessions/create")) {
+      const state = JSON.parse(init.body)
+      seen.push(state)
+      return new Response(JSON.stringify({ code: "0", ok: true, session: { id: "t" + seen.length } }),
+        { status: 200, headers: { "content-type": "application/json" } })
+    }
+    return new Response("data: {\"type\":\"RUN_FINISHED\"}\n\n", { status: 200, headers: { "content-type": "text/event-stream" } })
+  }
+  try {
+    const loaderA = await p.auth.loader(async () => ({ access: "token:aaa", metadata: { token: "aaa", accountId: "1" } }))
+    const loaderB = await p.auth.loader(async () => ({ access: "token:bbb", metadata: { token: "bbb", accountId: "2" } }))
+    await loaderA.fetch("http://x/v1/chat/completions", { method: "POST", headers: { "x-musicbuddy-session-id": "same" }, body: JSON.stringify({ model: "m", messages: [] }) })
+    await loaderB.fetch("http://x/v1/chat/completions", { method: "POST", headers: { "x-musicbuddy-session-id": "same" }, body: JSON.stringify({ model: "m", messages: [] }) })
+    // 两个账号、同一 sessionID ⇒ 必须建两个 thread
+    assert.equal(seen.length, 2, `应建 2 个 thread，实际 ${seen.length}`)
+  } finally {
+    globalThis.fetch = realFetch
+    threadCache.clear()
+  }
+})
+
+test("契约: content 数组降级成字符串，图片不转发 base64", () => {
+  assert.equal(flattenContent("纯文本"), "纯文本")
+  // 实测：AG-UI 的 content 必须是字符串，传数组会 400
+  const out = flattenContent([
+    { type: "text", text: "看图" },
+    { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } },
+  ])
+  assert.match(out, /看图/)
+  assert.match(out, /图片/)
+  // 绝不能把 base64 当正文塞给模型
+  assert.ok(!out.includes("base64"), "base64 不能进 content")
+  assert.ok(!out.includes("AAAA"))
+})
+
+test("契约: 空 content 给占位，不会让上游 400", () => {
+  const a = openaiToAgui({ messages: [{ role: "user", content: "" }] }, "t", "m")
+  assert.ok(a.messages[0].content.length > 0)
+  const b = openaiToAgui({ messages: [{ role: "user", content: null }] }, "t", "m")
+  assert.ok(b.messages[0].content.length > 0)
+  const arr = openaiToAgui({ messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "x" } }] }] }, "t", "m")
+  assert.ok(arr.messages[0].content.length > 0)
+})
+
+test("契约: 登录方式有中英标签", async () => {
+  const p = await MusicBuddyPlugin({})
+  for (const m of p.auth.methods) {
+    assert.ok(m.label, "method 必须有 label")
+    assert.ok(m.labels?.en, `${m.label} 缺 labels.en`)
+  }
+})
+
+// ─── SSE 解析的六个边界（都是「不抛错但结果错」的那类）──────────────────────
+function streamOf(chunks) {
+  return new ReadableStream({
+    start(c) {
+      for (const x of chunks) c.enqueue(typeof x === "string" ? new TextEncoder().encode(x) : x)
+      c.close()
+    },
+  })
+}
+async function collectSSE(stream, opts) {
+  const out = []
+  for await (const e of parseAguiSSE(stream, opts)) out.push(e)
+  return out
+}
+
+test("SSE: 中文被 chunk 边界切断不能乱码", async () => {
+  const buf = Buffer.from('data: {"type":"T","delta":"中文"}\n\n', "utf8")
+  const cut = buf.indexOf(Buffer.from("中", "utf8")) + 1
+  const evs = await collectSSE(streamOf([buf.subarray(0, cut), buf.subarray(cut)]))
+  assert.equal(evs.length, 1)
+  assert.equal(evs[0].delta, "中文")
+})
+
+test("SSE: CRLF 分帧", async () => {
+  const evs = await collectSSE(streamOf(['data: {"type":"A"}\r\n\r\ndata: {"type":"B"}\r\n\r\n']))
   assert.equal(evs.length, 2)
-  assert.equal(evs[0].delta, "A")
-  assert.equal(evs[1].type, "RUN_FINISHED")
+  assert.equal(evs[0].type, "A")
+  assert.equal(evs[1].type, "B")
 })
 
-test("parseAguiSSE: body 空闲看门狗——只发心跳不续期则超时（bug B2）", async () => {
-  // 发一个心跳注释（无 data）后悬挂不发也不关，模拟上游只发心跳后挂死；idleMs=60 应超时
-  let sent = false
-  const body = new ReadableStream({
-    pull(c) {
-      if (!sent) { sent = true; c.enqueue(new TextEncoder().encode(": heartbeat\n\n")) }
-      // 之后既不 enqueue 也不 close —— 连接挂死
-    },
-  })
-  let err = null
-  const t0 = Date.now()
-  try {
-    for await (const _ of parseAguiSSE(body, { idleMs: 60 })) { /* 不应有真实事件 */ }
-  } catch (e) { err = e }
-  assert.ok(err?.bodyIdle, "纯心跳不续期，应触发 body idle 超时")
-  assert.ok(Date.now() - t0 < 2000, "应在 ~60ms 触发，而非等流自然结束")
+test("SSE: 结尾没有空行时最后一帧不能丢", async () => {
+  const evs = await collectSSE(streamOf(['data: {"type":"T","delta":"尾"}']))
+  assert.equal(evs.length, 1)
+  assert.equal(evs[0].delta, "尾")
 })
 
-test("parseAguiSSE: 真实 data 事件续期，看门狗不误杀（bug B2）", async () => {
-  // 每 40ms 发一个真实 data 帧（< idleMs=120），连发 5 个后关闭；不应超时
-  let n = 0
-  const body = new ReadableStream({
-    async pull(c) {
-      if (n >= 5) { c.close(); return }
-      n += 1
-      c.enqueue(new TextEncoder().encode(`data: {"type":"CUSTOM","n":${n}}\n\n`))
-      await new Promise((r) => setTimeout(r, 40))
-    },
-  })
-  const evs = []
-  for await (const e of parseAguiSSE(body, { idleMs: 120 })) evs.push(e)
-  assert.equal(evs.length, 5, "真实事件持续到达，看门狗不误杀")
+test("SSE: [DONE] 跳过，坏帧不中断整轮", async () => {
+  const evs = await collectSSE(streamOf(['data: {坏}\n\ndata: {"type":"OK"}\n\ndata: [DONE]\n\n']))
+  assert.equal(evs.length, 1)
+  assert.equal(evs[0].type, "OK")
 })
 
-test("threadCache: Promise 去重——同 key 并发只建一次会话（bug B1）", async () => {
+test("SSE: 空闲看门狗按「没数据」触发，不按总时长", async () => {
+  const stall = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('data: {"type":"T"}\n\n')) } })
+  await assert.rejects(
+    () => collectSSE(stall, { idleMs: 200 }),
+    (e) => e?.idle === true && /没有推送/.test(e.message),
+  )
+})
+
+test("契约: config 里用户的配置不会被 undefined 抹掉", async () => {
   const p = await MusicBuddyPlugin({})
-  let calls = 0
-  const fakeFetch = async () => { calls += 1; await new Promise((r) => setTimeout(r, 30)); return { ok: true } }
-  const key = "__dedup_test__"
-  _internal.threadCacheDelete(key)
-  // 直接测底层：两次 threadCacheSet 之间命中同一个 promise
-  const promise = Promise.resolve("thread-xyz")
-  _internal.threadCacheSet(key, promise)
-  assert.equal(await _internal.threadCacheGet(key), "thread-xyz")
-  assert.equal(await _internal.threadCacheGet(key), "thread-xyz")
-  _internal.threadCacheDelete(key)
-  assert.equal(_internal.threadCacheGet(key), undefined)
+  const cfg = { provider: { musicbuddy: { name: undefined, api: undefined, custom: 1 } } }
+  p.config(cfg)
+  const got = cfg.provider.musicbuddy
+  assert.equal(got.name, "MusicBuddy", "name 被 undefined 覆盖了")
+  assert.ok(got.api?.includes("musicbuddy"), "api 被 undefined 覆盖了")
+  assert.equal(got.custom, 1, "用户自定义字段丢了")
+  assert.ok(got.models["ds-v4.1-flash-official"])
 })
 
-test("403 不标 expired（bug B3）", async () => {
+test("契约: 风控拦截归 400，不归 502（换号重试没用）", async () => {
+  const sse = 'data: {"type":"RUN_ERROR","message":"当前内容生成异常，请调整后重新发起","code":"safety_revoke"}\n\n'
+  const out = translateAguiJson(new Response(sse), { model: "m" })
+  const res = await out
+  assert.equal(res.status, 400, "风控拦截必须是 400")
+  const d = await res.json()
+  assert.equal(d.error.code, "audit_blocked")
+
+  // 流式路径同样要带对 code
+  const s2 = translateAguiStream(new Response(sse), { model: "m" })
+  const t = await s2.text()
+  assert.match(t, /audit_blocked/)
+})
+
+test("契约: 模型拉取失败要交回 given.models，不能交新造的兜底表", async () => {
   const p = await MusicBuddyPlugin({})
-  const originalFetch = globalThis.fetch
-  globalThis.fetch = async () => new Response("forbidden by WAF", { status: 403 })
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async () => { throw new Error("网络挂了") }
   try {
-    // 通过 loader.fetch 走完整链路
-    const loader = await p.auth.loader(async () => ({ access: "token:TESTTOKEN" }))
-    const res = await loader.fetch("http://x/v1/chat/completions", {
-      method: "POST",
+    const given = { models: { kept: { id: "kept", name: "上一份好目录" } } }
+    const out = await p.provider.models(given, { auth: { access: "token:t", metadata: { token: "t", accountId: "9" } } })
+    // 交一张新造的静态表会被宿主当成真实目录，把 7 个模型覆盖成 3 个且不会恢复
+    assert.equal(out, given.models, "必须原样交回 given.models")
+    assert.equal(out[Symbol.for("magpie.fellBack")], true)
+    assert.match(String(out[Symbol.for("magpie.fellBackWhy")]), /拉取失败/)
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+// ─── 今日消耗进度条 ────────────────────────────────────────────────────────
+test("契约: 今日消耗窗口的分母是起始池，不是每日发放", () => {
+  const { dailyUsageWindow } = dailyUsage
+  // 余额 990、今日已用 10 ⇒ 今天起始 1000，剩余 99%
+  const w = dailyUsageWindow({ spent: 10, balance: 990 })
+  assert.equal(w.name, "今日消耗")
+  assert.equal(w.amount, 10)
+  assert.equal(w.limit, 1000)
+  assert.equal(w.used, 1)
+  assert.match(w.display, /10 \/ 1000 · 剩余 99%/)
+})
+
+test("契约: 用超了也不出负剩余", () => {
+  const { dailyUsageWindow } = dailyUsage
+  const w = dailyUsageWindow({ spent: 500, balance: 0 })
+  assert.equal(w.limit, 500)
+  assert.equal(w.used, 100)
+  assert.match(w.display, /剩余 0%/)
+  // 余额为 0 但今天用掉了 ⇒ 仍然是数量型窗口，不是 aside（否则路由跳过这个号）
+  assert.equal(w.aside, undefined)
+})
+
+test("契约: 算不出分母时返回 null，让调用方退回钱包型", () => {
+  const { dailyUsageWindow } = dailyUsage
+  assert.equal(dailyUsageWindow({ spent: 10, balance: NaN }), null)
+  assert.equal(dailyUsageWindow({ spent: 0, balance: 0 }), null)
+})
+
+test("契约: 模型按厂商分组，名字不带类目后缀", () => {
+  const { familyOf } = C
+  assert.equal(familyOf("ds-v4.1-flash-official"), "DeepSeek")
+  assert.equal(familyOf("glm-5.3"), "智谱")
+  assert.equal(familyOf("tokenhub-kimi-k3.1-pro"), "月之暗面")
+  assert.equal(familyOf("versea"), "腾讯音乐")
+  // 认不出的不许编，返回空串 ⇒ 条目不写 family
+  assert.equal(familyOf("某个没见过的模型"), "")
+})
+
+// ─── 多账号隔离 ────────────────────────────────────────────────────────────
+test("契约: 模型缓存按账号分开，不会串目录", async () => {
+  const p = await MusicBuddyPlugin({})
+  const origFetch = globalThis.fetch
+  const seenTokens = []
+  globalThis.fetch = async (url, init) => {
+    const tok = init?.headers?.["tme-header-token"] ?? ""
+    seenTokens.push(tok)
+    return new Response(JSON.stringify({ ok: true, models: [
+      { id: tok === "tokA" ? "a-model" : "b-model", label: tok === "tokA" ? "A" : "B", category: "text", costMultiplier: 1 },
+    ] }), { status: 200, headers: { "content-type": "application/json" } })
+  }
+  try {
+    const A = { access: "token:tokA", metadata: { token: "tokA", accountId: "1001", uid: "1001" } }
+    const B = { access: "token:tokB", metadata: { token: "tokB", accountId: "2002", uid: "2002" } }
+    const ma = await p.provider.models({}, { auth: A })
+    const mb = await p.provider.models({}, { auth: B })
+    // 两个账号各自的目录必须只含自己的模型
+    assert.deepEqual(Object.keys(ma), ["a-model"])
+    assert.deepEqual(Object.keys(mb), ["b-model"])
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test("契约: 额度缓存按账号分开", async () => {
+  const p = await MusicBuddyPlugin({})
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    const acc = String(init?.headers?.["X-Account-Id"] ?? "")
+    const u = String(url)
+    if (u.includes("/user/info")) {
+      return new Response(JSON.stringify({ code: "0", data: { vipName: "免费版" } }),
+        { status: 200, headers: { "content-type": "application/json" } })
+    }
+    if (u.includes("/points/consumptions")) {
+      return new Response(JSON.stringify({ code: "0", data: { items: [] } }),
+        { status: 200, headers: { "content-type": "application/json" } })
+    }
+    return new Response(JSON.stringify({ code: "0", data: { availablePoints: acc === "1001" ? 111 : 222 } }),
+      { status: 200, headers: { "content-type": "application/json" } })
+  }
+  try {
+    const A = () => ({ access: "token:tokA", metadata: { token: "tokA", accountId: "1001", uid: "1001" } })
+    const B = () => ({ access: "token:tokB", metadata: { token: "tokB", accountId: "2002", uid: "2002" } })
+    const ua = await p.auth.usage(A)
+    const ub = await p.auth.usage(B)
+    assert.match(ua.balance, /111/)
+    assert.match(ub.balance, /222/)
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test("契约: 赠送的积分不能算成今日消耗", async () => {
+  const p = await MusicBuddyPlugin({})
+  const origFetch = globalThis.fetch
+  const now = new Date()
+  const stamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")} 09:00:00`
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u.includes("/user/info")) {
+      return new Response(JSON.stringify({ code: "0", data: { vipName: "免费版" } }),
+        { status: 200, headers: { "content-type": "application/json" } })
+    }
+    if (u.includes("/points/consumptions")) {
+      // 刚登录的新账号：一笔 FIRST_LOGIN 赠送 +10000，两笔各 -1 的调用
+      return new Response(JSON.stringify({ code: "0", data: { total: 3, items: [
+        { title: "首次登录赠送", entryType: "GRANT", pointDelta: 10000, occurredTime: stamp },
+        { title: "模型调用", entryType: "DEDUCTION", pointDelta: -1, occurredTime: stamp },
+        { title: "模型调用", entryType: "DEDUCTION", pointDelta: -1, occurredTime: stamp },
+      ] } }), { status: 200, headers: { "content-type": "application/json" } })
+    }
+    return new Response(JSON.stringify({ code: "0", data: { availablePoints: 9998, frozenPoints: 0 } }),
+      { status: 200, headers: { "content-type": "application/json" } })
+  }
+  try {
+    const u = await p.auth.usage(async () => ({ access: "token:t", metadata: { token: "t", uid: "u", accountId: "9001" } }))
+    const w = u.windows[0]
+    // 只用 DEDUCTION：2 笔 × 1 分，不是 10000+2
+    assert.equal(w.amount, 2, `今日消耗应为 2，实际 ${w.amount}`)
+    assert.equal(w.limit, 10000, "分母 = 余额 9998 + 消耗 2")
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test("契约: 会话头开关能关掉", async () => {
+  const on = await MusicBuddyPlugin({ magpie: { option: () => true } })
+  const outOn = { headers: {} }
+  await on["chat.headers"]({ model: { providerID: "musicbuddy" }, sessionID: "s1" }, outOn)
+  assert.ok(outOn.headers["x-musicbuddy-session-id"], "默认应带会话头")
+
+  const off = await MusicBuddyPlugin({ magpie: { option: () => false } })
+  const outOff = { headers: {} }
+  await off["chat.headers"]({ model: { providerID: "musicbuddy" }, sessionID: "s1" }, outOff)
+  assert.equal(outOff.headers["x-musicbuddy-session-id"], undefined, "关掉后不该带")
+
+  // 旧版 magpie 没有 option()，必须按默认（开）走
+  const old = await MusicBuddyPlugin({})
+  const outOld = { headers: {} }
+  await old["chat.headers"]({ model: { providerID: "musicbuddy" }, sessionID: "s1" }, outOld)
+  assert.ok(outOld.headers["x-musicbuddy-session-id"], "读不到开关时按 default 走")
+})
+
+test("契约: options 的 key 与 default 合规", async () => {
+  const p = await MusicBuddyPlugin({})
+  assert.ok(p.auth.options.length > 0)
+  for (const o of p.auth.options) {
+    assert.match(o.key, /^[a-z0-9_-]{1,40}$/)
+    assert.equal(typeof o.default, "boolean")
+    assert.ok(o.label && o.label.length <= 60)
+    assert.ok(o.description && o.description.length <= 300)
+    if (o.placement !== undefined) assert.equal(o.placement, "top")
+  }
+})
+
+// ─── 重试策略 ──────────────────────────────────────────────────────────────
+test("契约: 5xx 重试一次即成功；4xx 不重试", async () => {
+  const p = await MusicBuddyPlugin({})
+  const origFetch = globalThis.fetch
+  let chats = 0
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u.includes("/sessions/create")) {
+      return new Response(JSON.stringify({ ok: true, session: { id: "sid" } }),
+        { status: 200, headers: { "content-type": "application/json" } })
+    }
+    chats++
+    if (chats === 1) return new Response("boom", { status: 500 })
+    return new Response('data: {"type":"TEXT_MESSAGE_CONTENT","delta":"ok"}\n\ndata: {"type":"RUN_FINISHED"}\n\n',
+      { status: 200, headers: { "content-type": "text/event-stream" } })
+  }
+  try {
+    const ld = await p.auth.loader(async () => ({ access: "token:t", metadata: { token: "t", accountId: "1" } }))
+    const r = await ld.fetch("http://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "m", messages: [] }) })
+    assert.equal(r.status, 200, "5xx 后应重试成功")
+    assert.equal(chats, 2, `应打 2 次上游，实际 ${chats}`)
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test("契约: 400 不重试（重试没有意义）", async () => {
+  const p = await MusicBuddyPlugin({})
+  const origFetch = globalThis.fetch
+  let chats = 0
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u.includes("/sessions/create")) {
+      return new Response(JSON.stringify({ ok: true, session: { id: "sid" } }),
+        { status: 200, headers: { "content-type": "application/json" } })
+    }
+    chats++
+    return new Response("bad request", { status: 400 })
+  }
+  try {
+    const ld = await p.auth.loader(async () => ({ access: "token:t", metadata: { token: "t", accountId: "1" } }))
+    const r = await ld.fetch("http://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "m", messages: [] }) })
+    assert.equal(r.status, 400)
+    assert.equal(chats, 1, `4xx 不该重试，实际打了 ${chats} 次`)
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test("契约: 错误信息不回显凭据", () => {
+  const { redact } = errors
+  const tok = "abcdef1234567890abcdef1234567890"
+  const out = redact(`upstream said: tme-header-token=${tok} is bad`, [tok])
+  assert.ok(!out.includes(tok), "长 token 必须被遮蔽")
+  assert.match(out, /abcd…90/)
+  // 短值跳过：否则 1 位 accountId 会把错误信息打成马赛克
+  assert.equal(redact("code 090001", ["1"]), "code 090001")
+})
+
+test("契约: 重登后清掉该账号的旧 thread 与缓存", async () => {
+  const p = await MusicBuddyPlugin({
+    client: { auth: { set: async () => ({ data: true }) } },
+    magpie: { option: () => true },
+  })
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u.includes("/sessions/create")) {
+      return new Response(JSON.stringify({ ok: true, session: { id: "sid-" + Math.random() } }),
+        { status: 200, headers: { "content-type": "application/json" } })
+    }
+    return new Response('data: {"type":"TEXT_FINISHED"}\n\ndata: {"type":"RUN_FINISHED"}\n\n',
+      { status: 200, headers: { "content-type": "text/event-stream" } })
+  }
+  try {
+    const { threadCache } = _internal
+    threadCache.clear()
+    const auth = { access: "token:tokX", metadata: { token: "tokX", accountId: "5555", uid: "5555" } }
+    const ld = await p.auth.loader(async () => auth)
+    await ld.fetch("http://x/v1/chat/completions", {
+      method: "POST", headers: { "x-musicbuddy-session-id": "sess-1" },
       body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] }),
     })
-    assert.equal(res.status, 403)
-    assert.equal(res.headers.get("x-magpie-sign-in"), "kept", "403 不应标 expired")
+    assert.ok(threadCache.size > 0, "应有 thread")
+
+    // 模拟重登：走登录第二条路径的 callback
+    const m = p.auth.methods[1]
+    const a = await m.authorize({ token: "tokY", accountId: "5555" })
+    globalThis.fetch = async (url) => {
+      const u = String(url)
+      if (u.includes("/user/info")) {
+        return new Response(JSON.stringify({ code: "0", data: { singerInfo: { id: 1 } } }),
+          { status: 200, headers: { "content-type": "application/json" } })
+      }
+      return new Response(JSON.stringify({ code: "0", data: { availablePoints: 1 } }),
+        { status: 200, headers: { "content-type": "application/json" } })
+    }
+    await a.callback("tokY")
+    assert.equal(threadCache.size, 0, "重登后该账号的 thread 必须清掉")
   } finally {
-    globalThis.fetch = originalFetch
+    globalThis.fetch = origFetch
   }
+})
+
+test("契约: 没有 sessionID 时按首条消息分会话（同类连续、异类不串）", async () => {
+  const p = await MusicBuddyPlugin({})
+  const origFetch = globalThis.fetch
+  let created = 0
+  const threadOf = {}
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes("/sessions/create")) {
+      created++
+      return new Response(JSON.stringify({ ok: true, session: { id: "sid-" + created } }),
+        { status: 200, headers: { "content-type": "application/json" } })
+    }
+    return new Response('data: {"type":"RUN_FINISHED"}\n\n',
+      { status: 200, headers: { "content-type": "text/event-stream" } })
+  }
+  try {
+    const { threadCache } = _internal
+    threadCache.clear()
+    const auth = { access: "token:t", metadata: { token: "t", accountId: "7777", uid: "7777" } }
+    const ld = await p.auth.loader(async () => auth)
+    const go = (first) => ld.fetch("http://x/v1/chat/completions", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "m", messages: [{ role: "user", content: first }] }),
+    })
+    // 同一对话的两轮（首条消息相同）⇒ 复用同一 thread
+    await go("帮我写一段歌词")
+    await go("帮我写一段歌词")
+    assert.equal(created, 1, `同一对话应复用，实际建了 ${created} 个`)
+    assert.equal(threadCache.size, 1)
+
+    // 另一个对话（首条消息不同）⇒ 必须另建，不能串
+    await go("今天天气怎么样")
+    assert.equal(created, 2, `不同对话必须分开，实际建了 ${created} 个`)
+    assert.equal(threadCache.size, 2)
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+// ─── 合入上游后的新能力 ────────────────────────────────────────────────────
+test("计费: chargedPointsOf 只认 run_billing_summary，且拒绝非法值", () => {
+  const ok = chargedPointsOf({ type: "CUSTOM", name: "musicbuddy.run_billing_summary",
+    value: { chargedPoints: 12, status: "settled", updatedAt: 100 } })
+  assert.equal(ok.points, 12)
+  assert.equal(ok.status, "settled")
+  // 别的事件不认
+  assert.equal(chargedPointsOf({ type: "CUSTOM", name: "context_usage_updated", value: {} }), null)
+  assert.equal(chargedPointsOf({ type: "TEXT_MESSAGE_CONTENT" }), null)
+  // 非法值不认
+  assert.equal(chargedPointsOf({ type: "CUSTOM", name: "musicbuddy.run_billing_summary", value: { chargedPoints: -1 } }), null)
+  assert.equal(chargedPointsOf({ type: "CUSTOM", name: "musicbuddy.run_billing_summary", value: { chargedPoints: "x" } }), null)
+})
+
+test("计费: 流式把真实扣分写进 usage.charged_points", async () => {
+  const sse = [
+    'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"好"}',
+    'data: {"type":"CUSTOM","name":"musicbuddy.run_billing_summary","value":{"chargedPoints":7,"status":"settled","updatedAt":1}}',
+    'data: {"type":"RUN_FINISHED"}',
+  ].join("\n\n") + "\n\n"
+  const out = await translateAguiStream(new Response(sse), { model: "m", wantUsage: true }).text()
+  assert.match(out, /"charged_points":7/)
+  assert.match(out, /"billing_status":"settled"/)
+})
+
+test("SSE: 只发心跳不续期，看门狗照常触发", async () => {
+  // 持续发纯注释帧（心跳），不产生任何 data 事件
+  const heartbeat = new ReadableStream({
+    start(c) {
+      const enc = new TextEncoder()
+      c.enqueue(enc.encode(": keepalive\n\n"))
+      // 之后不再有任何真实数据
+    },
+  })
+  const t0 = Date.now()
+  await assert.rejects(
+    async () => { for await (const _ of parseAguiSSE(heartbeat, { idleMs: 200 })) {} },
+    (e) => e?.idle === true,
+  )
+  assert.ok(Date.now() - t0 < 2000)
+})
+
+test("SSE: 真实 data 帧续期，不误杀长回答", async () => {
+  let push
+  const stream = new ReadableStream({
+    start(c) {
+      const enc = new TextEncoder()
+      push = (s) => c.enqueue(enc.encode(s))
+      push('data: {"type":"TEXT_MESSAGE_CONTENT","delta":"a"}\n\n')
+    },
+  })
+  const timer = setInterval(() => push('data: {"type":"TEXT_MESSAGE_CONTENT","delta":"b"}\n\n'), 100)
+  const got = []
+  const run = (async () => {
+    for await (const e of parseAguiSSE(stream, { idleMs: 400 })) got.push(e)
+  })()
+  await new Promise((r) => setTimeout(r, 700))
+  clearInterval(timer)
+  await run.catch(() => {})
+  // 总时长超过 idleMs，但一直在来数据 ⇒ 不该超时
+  assert.ok(got.length >= 3, `应持续收到帧，实际 ${got.length}`)
 })

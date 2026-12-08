@@ -1,16 +1,15 @@
-// 凭据解析 / 持久化 / 登录换 token
+// 凭据解析 / 校验 / 登录换 token
+//
+// ⚠ 本插件**不自己落盘凭据**。早前有一份 writeBackup 写到 ~/.cache/magpie/：
+//   那个目录属于 magpie（插件的规矩是只读），而且它在 plugin-auth.json 之外
+//   多留一份明文 token —— 退出登录清不掉，等于凭据泄漏面翻倍。
+//   宿主自己的 client.auth.set 就是唯一真源。
 import { createHash, randomUUID } from "node:crypto"
-import { mkdir, readFile, writeFile } from "node:fs/promises"
-import { homedir } from "node:os"
-import { join } from "node:path"
 import {
   PROVIDER, ORIGIN, API_BASE, PASSPORT_BASE, LOGIN_URL, CLIENT_VERSION,
   HEADER_TOKEN, P_SMS_SEND, P_MOBILE_LOGIN, P_CHECK_PHONE,
-  P_QQ_LOGIN, P_USER_INFO, P_WX_QUICK, SESSION_TTL_MS, isExpiredCode,
+  P_QQ_LOGIN, P_USER_INFO, P_WX_QUICK, P_POINTS_CURRENT, SESSION_TTL_MS,
 } from "./constants.mjs"
-
-const BACKUP_DIR = join(homedir(), ".cache", "magpie")
-const backupPath = (uid) => join(BACKUP_DIR, `${PROVIDER}-auth-${String(uid).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64)}.json`)
 
 /** 三级回退解析凭据：access 前缀 → metadata.token → 裸 token。 */
 export function credsOf(auth) {
@@ -27,15 +26,11 @@ export function credsOf(auth) {
   }
   if (!token && raw && !raw.includes("{") && !raw.startsWith("cookie:")) token = raw
   const uid = String(meta.uid ?? auth.uid ?? "") || (token ? createHash("sha256").update(token).digest("hex").slice(0, 12) : "")
-  // X-Account-Id（正整数）：前端 localStorage['musicBuddyHeaderToken:account'].accountId。
-  // 部分账号/时段上游强制此头，缺了 AG-UI/points 端点 401（issue #3）。留在 metadata 透传。
-  const accountIdNum = String(meta.accountId ?? auth.accountId ?? "").replace(/\D/g, "")
-  const accountId = accountIdNum || String(uid).replace(/\D/g, "")
   return {
     token,
     uid,
-    accountId,
-    displayName: String(meta.displayName ?? auth.name ?? ""),
+    accountId: String(meta.accountId ?? auth.mbAccountId ?? ""),
+    displayName: String(meta.displayName ?? auth.accountId ?? auth.name ?? ""),
     phone: String(meta.phone ?? ""),
     source: String(meta.source ?? ""),
   }
@@ -46,10 +41,14 @@ export const recordOf = ({ token, uid, accountId = "", displayName = "", phone =
   type: "oauth",
   access: `token:${token}`,
   refresh: "",
-  expires: Date.now() + SESSION_TTL_MS,   // 毫秒，绝不能写 1（陷阱 #76⑦）
+  // ⚠ 必须是 0：MusicBuddy 没有 refresh 端点（契约：expires 为 0 或不存在 ⇒ 永不续期）。
+  //   早前写 Date.now()+30 天，意味着第 30 天宿主开始按 refreshLead 反复调 refresh，
+  //   而它永远返回 undefined —— 契约把「到期了却什么都没换回来」算作一次失败续期，
+  //   于是 30s→30min 退避重试，日志里全是无意义的续期失败。真实失效靠 401 兜底。
+  expires: 0,
   uid,
-  accountId: accountId || uid,
-  metadata: { kind: "token", token, uid, accountId: accountId || uid, displayName, phone, source },
+  accountId: displayName || uid,
+  metadata: { kind: "token", token, uid, accountId: String(accountId ?? ""), displayName, phone, source },
 })
 
 export function successOf(creds, extra = {}) {
@@ -57,21 +56,10 @@ export function successOf(creds, extra = {}) {
   return { ...recordOf(creds), ...extra, type: "success" }
 }
 
-/** 自持备份（BUG #36）：写 ~/.cache/magpie/musicbuddy-auth-<uid>.json，失败不阻塞。 */
-export async function writeBackup(creds) {
-  try {
-    await mkdir(BACKUP_DIR, { recursive: true, mode: 0o700 })
-    await writeFile(backupPath(creds.uid), JSON.stringify(recordOf(creds), null, 2), { mode: 0o600 })
-    return true
-  } catch { return false }
-}
-
-export async function readBackup(uid) {
-  try { return JSON.parse(await readFile(backupPath(uid), "utf8")) } catch { return null }
-}
+/** 自持备份已移除：见文件头的说明（凭据只由宿主保管）。 */
 
 // ─── 公共请求头构造 ──────────────────────────────────────────────────────────
-export function mbHeaders(token, extra = {}) {
+export function mbHeaders(token, accountId = "", extra = {}) {
   const h = {
     "Content-Type": "application/json;charset=utf-8",
     Accept: "application/json, text/plain, */*",
@@ -85,48 +73,87 @@ export function mbHeaders(token, extra = {}) {
     h["tme-header-herf"] = `${ORIGIN}/app`
     h["tme-header-trace"] = randomUUID().replaceAll("-", "")
     h["tme-source-platform"] = "web"
+    // AG-UI / 积分接口强制要求：缺了它一律 401「请求头 X-Account-Id 必须为正整数」
+    if (accountId) h["X-Account-Id"] = String(accountId)
   }
   return { ...h, ...extra }
 }
 
 /** 统一业务响应解析：HTTP200 + code 090001 = 未登录。 */
 export async function parseMb(res) {
-  let text = ""
-  try { text = await res.text() } catch { text = "" }
-  let doc = null
-  try { doc = JSON.parse(text) } catch { doc = null }
+  let doc
+  try { doc = await res.json() } catch { doc = null }
   const code = String(doc?.code ?? "")
+  const message = String(doc?.message ?? doc?.msg ?? "")
   const ok = doc?.ok === true || doc?.success === true || code === "0"
-  // issue #3：401 有两种成因——真过期 vs 缺 X-Account-Id。一律判 expired 会让用户反复登录死循环。
-  // body 里点名 X-Account-Id（中英文/正整数报错）→ 归类为缺账号 ID，不是过期。
-  const accountHeaderComplaint = /x-account-id|账号\s*id|account.?id/i.test(text) && res.status === 401
-  // 登录失效业务码：集中到 constants.mjs 单一来源（bug B9）；401 仅在非 header 投诉时同义
-  const expired = isExpiredCode(code) || (res.status === 401 && !accountHeaderComplaint)
-  return { doc, ok, expired, code, missingAccountId: accountHeaderComplaint }
+  // ⚠ 401 有两种含义，混成一种的后果很严重：
+  //   · token 过期      → expired（标账号、要人重登）
+  //   · 缺/错 X-Account-Id → missingAccount（请求头问题，重登也修不好，
+  //     因为新登录拿到的 token 一样缺这个头）
+  // 上游报错有中英文两种写法，正则两样都认（「账号 ID」/ "X-Account-Id"）
+  const missingAccount = res.status === 401 && /x-account-id|账号\s*id|account.?id/i.test(message)
+  // 登录失效业务码（login-re 实测集合）：100007 / 040003 / 090001；HTTP401 同义
+  const expired = !missingAccount &&
+    (["090001", "100007", "040003"].includes(code) || res.status === 401)
+  return { doc, ok, expired, missingAccount, code, message }
 }
 
-/** 校验 token 是否可用：打 user/info 拿真实 accountId（此端点不强制 X-Account-Id，永远拿得到身份）。
- *  拿到的 accountId 填进 creds，后续所有 AG-UI/points 请求自动带 X-Account-Id（issue #3）。 */
-export async function verifyToken(token, accountId = "", fetchImpl = fetch) {
+/**
+ * 校验 token 是否可用。
+ *
+ * ⚠ 只打 /user/info 是不够的：那个端点**不需要 X-Account-Id**，token 对、accountId
+ *   空或写错时它照样 200。于是「校验通过 → 保存 → 所有 AG-UI 请求 401」，
+ *   用户只会看到登录成功却什么都发不出去。所以拿到 accountId 后必须再验一个
+ *   **确实要求这个头**的端点（用 points/current，最轻）。
+ */
+export async function verifyToken(token, accountId = "", fetchImpl = fetch, signal) {
   if (!token) return { ok: false, reason: "空令牌" }
-  // 兼容旧调用 verifyToken(token, fetchImpl)
-  if (typeof accountId === "function") { fetchImpl = accountId; accountId = "" }
+  let doc, ok, expired, code
   try {
     const res = await fetchImpl(`${API_BASE}${P_USER_INFO}`, {
-      headers: mbHeaders(token), signal: AbortSignal.timeout(15_000),
+      headers: mbHeaders(token, accountId),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
     })
-    const { doc, ok, expired, code, missingAccountId } = await parseMb(res)
-    if (missingAccountId) return { ok: false, reason: "缺少账号 ID，请在 musicBuddyHeaderToken:account 里取 accountId" }
-    if (expired) return { ok: false, reason: `登录失效（code ${code}）` }
-    if (!ok) return { ok: false, reason: `校验失败（code ${code}）` }
-    // 账号 ID 优先用调用方抓到的（浏览器 localStorage），否则从 user/info 的 data.accountId 兜底。
-    const acct = String(accountId).replace(/\D/g, "") || String(doc?.data?.accountId ?? "").replace(/\D/g, "")
-    const uid = acct || String(doc?.data?.singerInfo?.id ?? createHash("sha256").update(token).digest("hex").slice(0, 12))
-    const displayName = String(doc?.data?.displayName ?? "")
-    return { ok: true, creds: { token, uid, accountId: acct || uid, displayName, source: "paste" } }
+    ;({ doc, ok, expired, code } = await parseMb(res))
   } catch (e) {
     return { ok: false, reason: `网络失败：${e?.message ?? e}` }
   }
+  if (expired) return { ok: false, reason: `登录失效（code ${code}）` }
+  if (!ok) return { ok: false, reason: `校验失败（code ${code}）` }
+
+  const data = doc?.data ?? {}
+  const singer = data?.singerInfo ?? doc?.singerInfo ?? data
+  const uid = String(singer?.id ?? data?.accountId ?? createHash("sha256").update(token).digest("hex").slice(0, 12))
+  const displayName = String(singer?.name ?? data?.displayName ?? "")
+  // 尽量从 user/info 里把账号 ID 捞出来（抓包只确认过 localStorage 那份，接口有就更好）
+  const guessed = String(data?.accountId ?? data?.account?.id ?? "").replace(/\D/g, "")
+  const acc = String(accountId ?? "").trim() || guessed
+
+  if (!acc) {
+    return {
+      ok: false,
+      reason: "这个令牌可用，但缺少账号 ID（X-Account-Id）。AG-UI 接口缺它一律 401 —— 请在第二个输入框填写 localStorage 里 musicBuddyHeaderToken:account 的 accountId 数字，或改用浏览器登录自动抓取。",
+    }
+  }
+
+  // 真验一次要求 X-Account-Id 的端点
+  try {
+    const probe = await fetchImpl(`${API_BASE}${P_POINTS_CURRENT}`, {
+      headers: mbHeaders(token, acc), signal: AbortSignal.timeout(15_000),
+    })
+    const p = await parseMb(probe)
+    if (p.missingAccount) {
+      return { ok: false, reason: `账号 ID 不被上游接受：X-Account-Id 必须是这个 token 对应的正整数 accountId（上游原话：${p.message.slice(0, 80)}）` }
+    }
+    if (p.expired) return { ok: false, reason: `登录失效（code ${p.code}）` }
+    if (!p.ok && !p.doc?.data) {
+      return { ok: false, reason: `账号 ID 校验失败（code ${p.code}）：${p.message.slice(0, 120)}` }
+    }
+  } catch (e) {
+    return { ok: false, reason: `账号 ID 校验失败：${e?.message ?? e}` }
+  }
+
+  return { ok: true, creds: { token, uid, accountId: acc, displayName, source: "paste" } }
 }
 
 // ─── 手机验证码登录 ──────────────────────────────────────────────────────────

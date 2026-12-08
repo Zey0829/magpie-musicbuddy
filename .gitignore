@@ -1,0 +1,4 @@
+.code/
+node_modules/
+*.tgz
+scripts/magpie-plugin-contract-full.txt

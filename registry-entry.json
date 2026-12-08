@@ -1,0 +1,12 @@
+{
+  "package": "magpie-musicbuddy",
+  "name": "MusicBuddy",
+  "providers": [
+    "musicbuddy"
+  ],
+  "summary": {
+    "en": "magpie-MusicBuddy: the Tencent Music AI creation platform in magpie — isolated browser sign-in, AG-UI chat relayed as OpenAI chat completions, live model catalog and the points balance.",
+    "zh": "magpie-MusicBuddy：把腾讯音乐的 AI 创作平台接进 magpie —— 隔离浏览器登录，AG-UI 对话按 OpenAI chat completions 收发，模型目录与积分余额同步显示。"
+  },
+  "icon": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%236c5ce7'/%3E%3Ctext x='32' y='43' font-size='30' text-anchor='middle' fill='white' font-family='sans-serif'%3EM%3C/text%3E%3C/svg%3E"
+}

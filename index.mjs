@@ -4,234 +4,372 @@
 // 工厂钩子：config / provider.models / "chat.headers" / auth.{provider,icon,options,methods,refresh,loader,usage}
 // loader.fetch 把 OpenAI 请求翻译成 AG-UI，再把 AG-UI SSE 翻译回 OpenAI chunk。
 //
-// 契约铁律：callback 成功对象顶层字段；fetch 里不读最终流；错误统一 errorResponse + signIn 头。
+// 契约依据（本机 magpie 0.1.5940 二进制内嵌的插件契约，见参考实现）：
+//   · config 路径读 `limit.context` / `limit.output`，不读 `context` / `maxTokens`
+//   · provider.models 的返回值**原样**当 Model 用，要 `api` + `capabilities` 全套
+//   · usage 顶层 balance 只认字符串；窗口 balance 只认数字；没有 used 的窗口路由不计入
+//   · expires 为 0 ⇒ 永不续期（没有 refresh 端点的插件必须这么写）
+//   · auth.options 是**布尔开关**，default 只认 true/false
 
-import { createHash } from "node:crypto"
 import {
-  PROVIDER, PROVIDER_NAME, ORIGIN, API_BASE, CLIENT_VERSION, ICON,
-  STATIC_MODELS, SESSION_TTL_MS, DEFAULT_MAX_TOKENS, DEFAULT_MODEL,
-  P_POINTS_CURRENT, P_POINTS_RULES, P_POINTS_CONSUMPTIONS,
-  P_REFERRAL_OVERVIEW, P_CHAT, LOGIN_URL,
-  THREAD_CACHE_TTL_MS, THREAD_CACHE_MAX, SSE_BODY_IDLE_MS, isExpiredCode,
+  PROVIDER, PROVIDER_NAME, API_BASE, ICON, CLIENT_VERSION,
+  staticModels, DEFAULT_MODEL,
+  P_POINTS_CURRENT, P_POINTS_CONSUMPTIONS, P_CHAT, LOGIN_URL, INVITE_URL,
 } from "./src/constants.mjs"
 import {
-  credsOf, recordOf, successOf, writeBackup, readBackup, mbHeaders,
+  credsOf, recordOf, successOf, mbHeaders,
   verifyToken, parseMb,
 } from "./src/credential.mjs"
 import {
-  loadModels, createSession, openaiToAgui, translateAguiStream, translateAguiJson, uuid,
-  billingSnapshot,
+  loadModels, createSession, openaiToAgui, translateAguiStream, translateAguiJson
 } from "./src/agui.mjs"
 import { browserTokenLogin } from "./src/browser-login.mjs"
+import { todayConsumption, dailyUsageWindow } from "./src/daily-usage.mjs"
+import { CODES, errorResponse, codeOfStatus, fromNetworkError, EXPIRED_CODES, redact } from "./src/errors.mjs"
 
-const snapshotModels = () => ({ ...STATIC_MODELS })
-const CODES = {
-  invalidRequest: "invalid_request_error",
-  signInRequired: "sign_in_required",
-  upstreamError: "upstream_error",
-  upstreamUnavailable: "upstream_unavailable",
+const snapshotModels = () => staticModels()
+
+// 契约的 auth.options 只支持布尔开关，数字型会被归一成 false（`o.default === true`），
+// 所以超时用常量，不放 options。
+const TIMEOUT_MS = 180_000
+const LOGIN_TIMEOUT_MS = 5 * 60_000
+
+// 站点账号行显示「并发 8」，这是上游给这个账号的事实额度
+const MAX_CONCURRENCY = 8
+
+const MISSING_ACCOUNT_RE = /X-Account-Id/i
+
+// 模型目录缓存：60 秒。宿主短时间内会连续调 models 钩子。
+const MODEL_TTL_MS = 60_000
+
+/**
+ * 上游 5xx / 429 重试一次。
+ *
+ * 只重试「上游那边出事了」这一类：4xx 重试没有意义（同样的请求还是会被拒）。
+ * 取消要立刻停，不能因为重试把用户已经放弃的请求又发一遍。
+ */
+async function fetchWithRetry(url, init, { retries = 1, signal } = {}) {
+  let last
+  for (let i = 0; i <= retries; i++) {
+    if (signal?.aborted) throw Object.assign(new Error("请求已取消"), { aborted: true })
+    last = await fetch(url, init)
+    const retriable = last.status === 429 || last.status >= 500
+    if (!retriable || i === retries) return last
+    try { await last.body?.cancel?.() } catch {}
+
+    // 429 常带 Retry-After：尊重它，但封顶 10 秒 —— 上游说「等 1 小时」时
+    // 不能把宿主的请求挂那么久。秒数或 HTTP 日期两种写法都认。
+    let wait = 400 * (i + 1)
+    const ra = last.headers?.get?.("retry-after")
+    if (ra) {
+      const secs = Number(ra)
+      if (Number.isFinite(secs) && secs > 0) wait = Math.min(secs * 1000, 10_000)
+      else {
+        const when = Date.parse(ra)
+        if (Number.isFinite(when)) wait = Math.max(0, Math.min(when - Date.now(), 10_000))
+      }
+    }
+    await new Promise((r) => setTimeout(r, wait))
+  }
+  return last
 }
+const modelCache = new Map()   // key -> { at, models } | { pending }
 
-// 认证头：带上 X-Account-Id（issue #3）。缺失时部分账号 AG-UI/points 端点 401。
-const authH = (creds, extra = {}) => mbHeaders(creds.token, {
-  ...(creds.accountId ? { "X-Account-Id": String(creds.accountId) } : {}),
-  ...extra,
-})
+// 额度缓存：宿主画卡片会频繁读，每次打两个接口（points + user/info）太浪费。
+// 成功 30 秒、失败 5 秒：失败要快速重试，成功没必要。
+const USAGE_OK_MS = 30_000
+const USAGE_FAIL_MS = 5_000
+const usageCache = new Map()   // key -> { at, ttl, value }
+const dailyCache = new Map()   // key -> { at, value }  今日消耗（翻页取，比余额贵）
+const DAILY_TTL_MS = 60_000
 
-function errorResponse(message, status = 500, code = CODES.upstreamError, { signIn = "kept" } = {}) {
-  return new Response(JSON.stringify({ error: { message: String(message ?? ""), type: "error", code } }), {
-    status,
-    headers: { "content-type": "application/json", "x-magpie-sign-in": signIn },
-  })
-}
+// ── AG-UI 会话缓存 ────────────────────────────────────────────────────────
+// 上限 500 条 + 30 分钟 TTL：会话 id 由上游签发，攒着不管就是内存泄漏，
+// 而且换账号后旧条目永远不会再被读到。
+const THREAD_TTL_MS = 30 * 60_000
+const THREAD_MOST = 500
+const threadCache = new Map()
 
-// magpie 会话 ID → AG-UI threadId 缓存（避免每轮重建会话）
-// 存 Promise 去重并发（B1）+ createdAt TTL + LRU 上限：
-// - 同 sessionID 并发只 createSession 一次（Promise 共享）
-// - TTL 到期自动重建（服务端 thread 会过期）
-// - 上限 500 防长期内存泄漏
-const threadCache = new Map() // key -> { promise, at }
-function threadCacheGet(key) {
+function threadGet(key) {
   const hit = threadCache.get(key)
-  if (!hit) return undefined
-  if (Date.now() - hit.at > THREAD_CACHE_TTL_MS) {
+  if (!hit) return ""
+  if (Date.now() - hit.at > THREAD_TTL_MS) {
     threadCache.delete(key)
-    return undefined
+    return ""
   }
-  // LRU：命中时移到末尾
-  threadCache.delete(key)
-  threadCache.set(key, hit)
-  return hit.promise
+  // 命中即续期，让它按最近使用淘汰
+  hit.at = Date.now()
+  return hit.id
 }
-function threadCacheSet(key, promise) {
-  threadCache.delete(key)
-  threadCache.set(key, { promise, at: Date.now() })
-  while (threadCache.size > THREAD_CACHE_MAX) {
-    threadCache.delete(threadCache.keys().next().value)
+
+function threadSet(key, id) {
+  threadCache.set(key, { id, at: Date.now() })
+  if (threadCache.size > THREAD_MOST) {
+    // Map 保持插入顺序，先丢最旧的一批
+    let drop = threadCache.size - THREAD_MOST
+    for (const k of threadCache.keys()) {
+      if (drop-- <= 0) break
+      threadCache.delete(k)
+    }
   }
 }
-function threadCacheDelete(key) { threadCache.delete(key) }
 
 export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
   const log = (message, level = "info") => {
     try { client?.app?.log?.({ service: PROVIDER, level, message }) } catch {}
   }
-  const option = (key, fallback) => {
-    try {
-      const v = magpie?.option?.(PROVIDER, key)
-      return v === undefined || v === null ? fallback : v
-    } catch { return fallback }
-  }
-  // 宿主 option() 对未配置数字选项会返回 ""；AbortSignal.timeout("") 会立即超时 → 504。
-  const numOption = (key, fallback) => {
-    const n = Number(option(key, fallback))
-    return Number.isFinite(n) && n > 0 ? n : fallback
-  }
 
   const persist = async (record) => {
+    const acc = String(record?.metadata?.accountId ?? "")
+    // 重登/换 token 后，旧 thread 与旧额度都不再有效：
+    //   · thread 会绑在旧会话上，继续用可能被上游当成别人的会话
+    //   · 缓存里的额度是旧账号的数
+    // refresh 钩子靠不住 —— expires 是 0，宿主永远不会调它。
+    if (acc) {
+      // thread 的键是 `${accountId}\u0000${sessionID}`，分隔符是 NUL 不是竖线
+      for (const k of [...threadCache.keys()]) if (k.startsWith(`${acc}\u0000`)) threadCache.delete(k)
+      modelCache.delete(`${acc}|${String(record?.metadata?.token ?? "").slice(-8)}`)
+      usageCache.delete(acc)
+      dailyCache.delete(`daily|${acc}`)
+    }
     try { await client?.auth?.set?.({ path: { id: PROVIDER }, body: record }) } catch (e) {
       log(`保存登录态失败：${e?.message ?? e}`, "warn")
     }
   }
 
-  // ── 会话 threadId 复用（Promise 去重 + TTL + LRU，bug B1）─────────────────
-  async function threadFor(token, accountId, sessionID, fetchImpl) {
-    const key = `${token.slice(0, 12)}:${sessionID || "default"}`
-    const hit = threadCacheGet(key)
-    if (hit) return hit
+  // ── 会话 threadId 复用 ────────────────────────────────────────────────────
+  // 键锚在 **accountId + 会话 id** 上：
+  //   · 只用 token 前缀 → 重登后新 token 命不中旧缓存，旧 thread 永远留着占内存
+  //   · 只用 sessionID  → 两个账号同一会话 id 会互相串会话
+  async function threadFor(token, accountId, sessionID, fetchImpl, signal, conversationKey) {
     const state = { agent_id: "musicbuddy", client_protocol_version: CLIENT_VERSION }
-    // 存 Promise：同 sessionID 并发只建一次会话，避免 threadId 被后者覆盖导致上下文串错
-    const p = createSession(token, state, accountId, fetchImpl)
-    threadCacheSet(key, p)
+
+    // ⚠ 没有 sessionID 时**不能**落到一个共享的 "default" 键上：那样所有对话
+    //   会共用同一个上游 thread，上下文互相污染，等于把 A 会话的内容带进 B。
+    //   但也不能每次新建 —— 实测平台靠 threadId 维持上下文、每次只取最后一条
+    //   消息，新建就等于每轮失忆。兜底用「首条用户消息」哈希：客户端发全量
+    //   历史时它跨轮稳定，所以同一对话命中同一 thread，不同对话不会撞。
+    const stable = sessionID || conversationKey || ""
+    if (!stable) {
+      return createSession(token, state, accountId, fetchImpl, signal)
+    }
+
+    const key = `${accountId || "anon"}\u0000${stable}`
+    const hit = threadGet(key)
+    if (hit) return hit
+    // 并发去重：同一会话的多条请求同时进来时不能各建一个上游会话。
+    // 持有一个在途 Promise，后来者等同一个结果。
+    const inflight = threadCache.get(key)?.pending
+    if (inflight) return inflight
+
+    const pending = (async () => {
+      const id = await createSession(token, state, accountId, fetchImpl, signal)
+      threadSet(key, id)
+      return id
+    })()
+    threadCache.set(key, { pending, at: Date.now() })
     try {
-      return await p
-    } catch (e) {
-      threadCacheDelete(key) // 失败不缓存，下次重试
-      throw e
+      return await pending
+    } finally {
+      const cur = threadCache.get(key)
+      if (cur?.pending === pending) threadCache.delete(key)
     }
   }
 
   // ── chat 主处理 ───────────────────────────────────────────────────────────
-  async function handleChat(getAuth, { headers: rawHeaders, body, sessionID }) {
+  async function handleChat(getAuth, { headers: rawHeaders, body, sessionID, signal }) {
+    // 宿主可能在排队期间就放弃了：先看一眼，别为一个已经没人要的请求去扣积分
+    if (signal?.aborted) return errorResponse("请求已取消", CODES.invalidRequest, { status: 499 })
+
     let creds
     try { creds = credsOf(await getAuth()) } catch (e) {
-      return errorResponse(`读取登录态失败：${e?.message ?? e}`, 401, CODES.signInRequired, { signIn: "expired" })
+      return errorResponse(`读取登录态失败：${e?.message ?? e}`, CODES.signInRequired, { signIn: "expired" })
     }
-    if (!creds.token) return errorResponse("未登录：先在 magpie 里登录 MusicBuddy", 401, CODES.signInRequired, { signIn: "expired" })
+    if (!creds.token) {
+      return errorResponse("未登录：先在 magpie 里登录 MusicBuddy", CODES.signInRequired, { signIn: "expired" })
+    }
+    // 缺账号 ID 是**请求头配置问题**，不是登录失效 —— 说清楚要补什么，别让人反复重登
+    if (!creds.accountId) {
+      return errorResponse(
+        "本地登录态里没有账号 ID（X-Account-Id）。MusicBuddy 的 AG-UI 接口缺它一律 401 —— 请重新登录（浏览器登录会自动抓取账号 ID）。",
+        CODES.missingAccount,
+      )
+    }
 
     let parsed
     try { parsed = typeof body === "string" ? JSON.parse(body) : body } catch {
-      return errorResponse("请求体不是合法 JSON", 400, CODES.invalidRequest)
+      return errorResponse("请求体不是合法 JSON", CODES.invalidRequest)
     }
-    if (!parsed || typeof parsed !== "object") return errorResponse("请求体为空", 400, CODES.invalidRequest)
+    if (!parsed || typeof parsed !== "object") return errorResponse("请求体为空", CODES.invalidRequest)
 
     const model = String(parsed.model ?? DEFAULT_MODEL)
     const wantStream = parsed.stream === true
 
+    // 会话兜底键：首条用户消息。客户端发全量历史时它跨轮不变，
+    // 所以同一对话命中同一个上游 thread，不同对话不会撞。
+    const conversationKey = (() => {
+      const msgs = Array.isArray(parsed.messages) ? parsed.messages : []
+      const firstUser = msgs.find((m) => m?.role === "user")
+      if (!firstUser) return ""
+      const t = typeof firstUser.content === "string" ? firstUser.content : JSON.stringify(firstUser.content ?? "")
+      if (!t) return ""
+      let h = 0
+      for (let i = 0; i < t.length; i++) h = (h * 31 + t.charCodeAt(i)) | 0
+      return `c${(h >>> 0).toString(36)}`
+    })()
+
     // 创建/复用 AG-UI 会话
-    let threadId
+    let threadId = ""
     try {
-      threadId = await threadFor(creds.token, creds.accountId, sessionID, fetch)
+      threadId = await threadFor(creds.token, creds.accountId, sessionID, fetch, signal, conversationKey)
     } catch (e) {
-      if (e?.signIn === "expired") return errorResponse(e.message, 401, CODES.signInRequired, { signIn: "expired" })
-      // 会话创建失败：让本轮不带 threadId 重试一次（上游可能自动建）
-      threadId = ""
+      if (signal?.aborted) return errorResponse("请求已取消", CODES.invalidRequest, { status: 499 })
+      if (e?.signIn === "expired") {
+        return errorResponse(e.message, CODES.sessionExpired, { signIn: "expired" })
+      }
+      // ⚠ 不能退化去「不带 threadId 继续」：实测空 threadId 时上游回的是
+      //   HTTP 200 + RUN_ERROR safety_revoke「当前内容生成异常，请调整后重新发起」——
+      //   用户会以为是内容违规，改半天 prompt 也修不好。这里必须硬失败并说清原因。
+      const msg = `创建 MusicBuddy 会话失败：${e?.message ?? e}`
+      log(msg, "warn")
+      return errorResponse(msg, CODES.upstreamError)
     }
 
     const aguiBody = openaiToAgui(parsed, threadId, model)
     let upstream
     try {
-      upstream = await fetch(`${API_BASE}${P_CHAT}`, {
+      upstream = await fetchWithRetry(`${API_BASE}${P_CHAT}`, {
         method: "POST",
-        headers: authH(creds),
+        headers: mbHeaders(creds.token, creds.accountId),
         body: JSON.stringify(aguiBody),
-        signal: AbortSignal.timeout(numOption("timeoutMs", 180_000)),
+        // ⚠ 必须把调用方的 signal 一并带上：用户点「停止」时宿主会 abort 它。
+        //   只给 timeout 的话，上游会继续跑完整轮 —— 继续扣积分，用户却以为停了。
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]) : AbortSignal.timeout(TIMEOUT_MS),
         redirect: "error",
-      })
+      }, { signal })
     } catch (e) {
-      if (e?.name === "TimeoutError" || e?.name === "AbortError") {
-        return errorResponse(`等待超时：${e?.message ?? e}`, 504, CODES.upstreamError)
+      // 用户主动停止 ≠ 上游超时。报成 504 会让 agent 去重试一次用户已经放弃的请求。
+      if (signal?.aborted) {
+        return errorResponse("请求已取消", CODES.invalidRequest, { status: 499 })
       }
-      return errorResponse(`网络错误：${e?.message ?? e}`, 503, CODES.upstreamUnavailable)
+      const f = fromNetworkError(e)
+      return errorResponse(f.message, f.code, { status: f.status, signIn: f.signIn })
     }
 
-    if (upstream.status === 401) {
-      // issue #3：401 有两种——真过期 vs 缺 X-Account-Id。后者判 expired 会让用户反复登录死循环。
-      let detail = ""
-      try { detail = await upstream.text() } catch {}
-      if (/x-account-id|账号\s*id|account.?id/i.test(detail)) {
-        return errorResponse(`缺少 X-Account-Id（账号 ID）：${detail.slice(0, 200)}`, 400, CODES.invalidRequest, { signIn: "kept" })
-      }
-      return errorResponse("上游判定登录失效（401）", 401, CODES.signInRequired, { signIn: "expired" })
-    }
-    if (upstream.status === 403) {
-      // bug B3：403 多为内容审核/限流/WAF/权限，不是鉴权失效。
-      // 一律标 expired 会写 lapsed 粘性标记（陷阱 #84/#85），凭据有效却显示「已退出登录」。
-      const detail = await upstream.text().catch(() => "")
-      return errorResponse(`上游拒绝（403）：${detail.slice(0, 300)}`, 403, CODES.upstreamError, { signIn: "kept" })
-    }
     if (!upstream.ok) {
-      const detail = await upstream.text().catch(() => "")
-      return errorResponse(`上游 HTTP ${upstream.status}：${detail.slice(0, 300)}`, upstream.status, CODES.upstreamError)
+      const raw = await upstream.text().catch(() => "")
+      const detail = redact(raw, [creds.token])
+      // 401 有两种：token 过期 / 缺 X-Account-Id。后者重登修不好，必须分开报
+      if ((upstream.status === 401 || upstream.status === 403) && MISSING_ACCOUNT_RE.test(detail)) {
+        return errorResponse(
+          `上游要求 X-Account-Id，当前登录记录里没有可用的账号 ID：${detail.slice(0, 200)}。请用「浏览器登录」重新导入（它会同时抓 token 和 accountId）`,
+          CODES.missingAccount,
+        )
+      }
+      if (upstream.status === 401 || upstream.status === 403) {
+        return errorResponse(`上游判定登录失效：${detail.slice(0, 200)}`, CODES.sessionExpired, { signIn: "expired" })
+      }
+      return errorResponse(`上游 HTTP ${upstream.status}：${detail.slice(0, 300)}`, codeOfStatus(upstream.status))
     }
 
-    // 业务码失效（HTTP200 但未登录）——集中判定（B9）
+    // 业务码 090001（HTTP 200 但未登录）
     const ct = upstream.headers?.get?.("content-type") ?? ""
     if (!ct.includes("event-stream")) {
       const text = await upstream.text().catch(() => "")
-      try {
-        const doc = JSON.parse(text)
-        if (isExpiredCode(doc?.code)) {
-          return errorResponse(`登录已失效（code ${doc.code}）`, 401, CODES.signInRequired, { signIn: "expired" })
+      let doc = null
+      try { doc = JSON.parse(text) } catch { /* 非 JSON，按未知内容处理 */ }
+      if (doc) {
+        const bizCode = String(doc?.code ?? "")
+        if (MISSING_ACCOUNT_RE.test(String(doc?.message ?? ""))) {
+          return errorResponse(`上游要求 X-Account-Id：${doc.message}。请用「浏览器登录」重新导入`, CODES.missingAccount)
+        }
+        if (EXPIRED_CODES.includes(bizCode)) {
+          return errorResponse(`登录已失效（code ${bizCode}）`, CODES.sessionExpired, { signIn: "expired" })
         }
         if (doc?.success === false || doc?.ok === false) {
-          return errorResponse(doc?.message || doc?.msg || "上游业务错误", 502, CODES.upstreamError)
+          return errorResponse(String(doc?.message ?? doc?.msg ?? "上游业务错误"), CODES.upstreamError)
         }
-      } catch { /* 非 JSON 忽略 */ }
-      // 上游直接返回了 OpenAI JSON（可能新版支持）——原样透传
-      return new Response(text, { status: 200, headers: { "content-type": "application/json" } })
+        // 上游直接回了 OpenAI 形状的 JSON（新版可能支持）—— 原样透传
+        return new Response(text, { status: 200, headers: { "content-type": "application/json" } })
+      }
+      // 既不是 SSE 也不是 JSON：多半是网关错误页，别把它当模型回答
+      return errorResponse(`MusicBuddy 返回了非预期内容（content-type: ${ct || "无"}）：${text.slice(0, 200)}`, CODES.upstreamError)
     }
 
-    const idleMs = numOption("sseIdleMs", SSE_BODY_IDLE_MS)
+    const sid = sessionID || conversationKey
     return wantStream
-      ? translateAguiStream(upstream, { model, wantUsage: true, sessionID, idleMs })
-      : translateAguiJson(upstream, { model, sessionID, idleMs })
+      ? translateAguiStream(upstream, { model, wantUsage: true, sessionID: sid })
+      : translateAguiJson(upstream, { model, sessionID: sid })
   }
+
 
   return {
     config(cfg) {
       cfg.provider ??= {}
       const was = cfg.provider[PROVIDER] ?? {}
+      // 顺序要紧：先铺用户那份（was），再逐字段 ??= 补默认值。
+      // 反过来写（先默认再 ...was）会把 undefined 也铺上去，用户配置里只要有一个
+      // 同名键是 undefined，默认值就被抹掉 —— 卡片会变成空的。
       cfg.provider[PROVIDER] = {
-        name: PROVIDER_NAME,
-        npm: "@ai-sdk/openai-compatible",
-        api: `${API_BASE}/api`,
         ...was,
+        name: was.name ?? PROVIDER_NAME,
+        npm: was.npm ?? "@ai-sdk/openai-compatible",
+        api: was.api ?? `${API_BASE}/api`,
+        // 模型取并集：用户写的覆盖我们的；宿主的 disabled 由它自己处理
         models: { ...snapshotModels(), ...(was.models ?? {}) },
       }
     },
 
     "chat.headers": async (input, output) => {
-      const id = input?.model?.providerID ?? input?.provider?.info?.id ??
-        input?.model?.provider ?? input?.providerID ?? input?.provider?.id
-      if (id && id !== PROVIDER) return
-      if (!input?.sessionID) return
-      // 多形状兜底：确保 sessionID 注入到 loader.fetch 的 init.headers（bug B4）
+      const id = input?.model?.providerID ?? input?.provider?.info?.id
+      if (id !== PROVIDER || !input?.sessionID) return
+      // 开关在使用点实时读：切换开关不会重跑插件工厂，在工厂里读成常量会永远停在旧值
+      if (magpie?.option?.(PROVIDER, "session-header") === false) return
       output.headers["x-musicbuddy-session-id"] = String(input.sessionID).slice(0, 128)
     },
 
     provider: {
       id: PROVIDER,
-      async models(_provider, { auth } = {}) {
+      async models(given, { auth, signal, refresh } = {}) {
         const creds = credsOf(auth)
-        if (!creds.token) return snapshotModels()
+        if (!creds.token || !creds.accountId) return snapshotModels()
+
+        // 缓存 + 单飞：宿主刷新额度、切换模型、列目录时会反复调这个钩子，
+        // 每次都打上游既慢又可能被限流。60 秒内的并发调用合成一次。
+        // refresh: true 是宿主明确要重新拉（用户点了刷新），必须吃一次上游
+        const key = `${creds.accountId}|${creds.token.slice(-8)}`
+        const hit = modelCache.get(key)
+        if (!refresh && hit && Date.now() - hit.at < MODEL_TTL_MS) return hit.models
+        if (hit?.pending) return hit.pending
+
+        const pending = (async () => {
+          try {
+            const models = await loadModels(creds.token, creds.accountId, fetch, signal)
+            const out = Object.keys(models).length ? models : snapshotModels()
+            modelCache.set(key, { at: Date.now(), models: out })
+            return out
+          } catch (e) {
+            if (e?.signIn === "expired") {
+              modelCache.delete(key)
+              throw Object.assign(new Error(e.message), { signIn: "expired" })
+            }
+            log(`模型目录拉取失败：${e?.message ?? e}`, "warn")
+            // ⚠ 契约：只有「原样交回给你的那份」或带 Symbol.for("magpie.fellBack")
+            //   才算回退。交一张**新造的**静态表会被当成真实目录，把上一份好目录覆盖掉
+            //   —— 上游抖动一次，模型列表就从 7 个变成 3 个静态兜底，而且不会自己恢复。
+            const fallback = given?.models ?? snapshotModels()
+            try { fallback[Symbol.for("magpie.fellBack")] = true } catch {}
+            try { fallback[Symbol.for("magpie.fellBackWhy")] = `MusicBuddy 模型目录拉取失败：${e?.message ?? e}` } catch {}
+            return fallback
+          }
+        })()
+
+        modelCache.set(key, { pending })
         try {
-          const models = await loadModels(creds.token, creds.accountId)
-          return Object.keys(models).length ? models : snapshotModels()
-        } catch (e) {
-          if (e?.signIn === "expired") throw Object.assign(new Error(e.message), { signIn: "expired" })
-          log(`模型目录拉取失败：${e?.message ?? e}`, "warn")
-          return snapshotModels()
+          return await pending
+        } finally {
+          const cur = modelCache.get(key)
+          if (cur?.pending === pending) modelCache.delete(key)
         }
       },
     },
@@ -239,39 +377,47 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
     auth: {
       provider: PROVIDER,
       icon: ICON,
-      maxConcurrency: 2,
+      maxConcurrency: MAX_CONCURRENCY,
       refreshLead: 5 * 60_000,
 
+      // 契约里 auth.options 只支持布尔开关（default 只认 true/false），
+      // 拿它当数字输入框用会被静默归一成 false。这里只留真有开关语义的。
       options: [
-        { key: "timeoutMs", label: "请求超时（毫秒）", description: "AG-UI 生成较慢，默认 180000。", default: 180_000 },
-        { key: "loginTimeoutMs", label: "浏览器登录等待（毫秒）", description: "等待你完成登录的最长时间，默认 300000（5 分钟）。", default: 300_000 },
-        { key: "sseIdleMs", label: "SSE 正文空闲超时（毫秒）", description: "正文超过此时间无真实事件即中断，防上游只发心跳挂死，默认 45000。", default: SSE_BODY_IDLE_MS },
+        {
+          key: "session-header",
+          label: "附带会话头",
+          labels: { en: "Send session header" },
+          description: "打开后每个请求带 x-musicbuddy-session-id，让同一会话复用上游 thread；关掉便于对比上游的缓存与计费行为。",
+          descriptions: { en: "Send x-musicbuddy-session-id so a conversation reuses its upstream thread. Turn it off to compare upstream caching and billing." },
+          default: true,
+          placement: "top",
+        },
       ],
 
       methods: [
         {
           type: "oauth",
           label: "浏览器登录（自动抓 token）",
+          labels: { en: "Sign in with a browser (captures the token)" },
           async authorize() {
             return {
               url: LOGIN_URL,
-              instructions: "会打开一个隔离的临时浏览器窗口（不碰日常浏览器数据）；在其中用微信/QQ/手机号登录 MusicBuddy。登录成功后自动从 localStorage 读取 musicBuddyHeaderToken 并导入，窗口随即关闭。",
+              instructions: "会打开一个隔离的临时浏览器窗口（不碰日常浏览器数据）；在其中用微信/QQ/手机号登录 MusicBuddy。登录成功后自动从 localStorage 读取 musicBuddyHeaderToken 与账号 ID 并导入，窗口随即关闭。\n\nA throwaway browser window opens (your normal browser data is untouched). Sign in with WeChat / QQ / phone; the token and account id are read from localStorage and imported, then the window closes.",
               method: "auto",
               opened: true,
               async callback(_code, { signal } = {}) {
                 try {
-                  // 真正启动隔离 Chromium + CDP 轮询 localStorage（dumate 同款成熟模式）
                   const { result } = await browserTokenLogin({
                     url: LOGIN_URL,
                     signal,
-                    timeoutMs: numOption("loginTimeoutMs", 5 * 60_000),
+                    timeoutMs: LOGIN_TIMEOUT_MS,
                     onCapture: async ({ token, accountId, href }) => {
-                      const v = await verifyToken(token, accountId)
+                      // AG-UI 全靠 X-Account-Id，没有它就等于没登录
+                      if (!accountId) return { done: false, error: "还没读到账号 ID（musicBuddyHeaderToken:account），请在窗口里点一下进入主页" }
+                      const v = await verifyToken(token, accountId, fetch, signal)
                       if (!v.ok) return { done: false, error: `令牌不可用：${v.reason}` }
                       const creds = { ...v.creds, source: "browser" }
                       const record = successOf(creds)
-                      // 先落自持备份，再返回成功对象让宿主写 plugin-auth.json（双保险）
-                      await writeBackup(creds)
                       await persist(record)
                       return { done: true, result: record }
                     },
@@ -287,14 +433,17 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
         {
           type: "oauth",
           label: "粘贴访问令牌（tme-header-token）",
+          labels: { en: "Paste an access token" },
           prompts: [
-            { type: "text", key: "token", message: "访问令牌", placeholder: "登录后 F12 → Application → Local Storage → musicBuddyHeaderToken 的值" },
-            { type: "text", key: "accountId", message: "账号 ID（X-Account-Id，可选）", placeholder: "同处 musicBuddyHeaderToken:account 的 accountId；留空则从令牌解析，部分账号必填" },
+            { type: "text", key: "token", message: "访问令牌", messages: { en: "Access token" },
+              placeholder: "登录后 F12 → Application → Local Storage → musicBuddyHeaderToken 的值" },
+            { type: "text", key: "accountId", message: "账号 ID（X-Account-Id）", messages: { en: "Account ID (X-Account-Id)" },
+              placeholder: "同处 musicBuddyHeaderToken:account 里 JSON 的 accountId 数字，缺了它 AG-UI 一律 401" },
           ],
           async authorize(inputs) {
             return {
               url: "",
-              instructions: "登录 musicbuddy.cn 后，从开发者工具 localStorage 复制 musicBuddyHeaderToken；若报 401 缺 X-Account-Id，再填 musicBuddyHeaderToken:account 里的 accountId。",
+              instructions: "登录 musicbuddy.cn 后，从开发者工具 localStorage 的 musicBuddyHeaderToken 复制值粘贴；账号 ID 在同一处的 musicBuddyHeaderToken:account 里。",
               method: "code",
               placeholder: "粘贴 token",
               async callback(code) {
@@ -306,7 +455,6 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
                 const creds = v.creds
                 const record = successOf(creds)
                 await persist(record)
-                await writeBackup(creds)
                 return record
               },
             }
@@ -321,59 +469,52 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
       async refresh(auth) {
         const creds = credsOf(auth)
         if (!creds.token) throw Object.assign(new Error("未登录"), { signIn: "expired" })
-        // MusicBuddy 无独立 refresh 端点；token 未过期就继续用，不误判掉线（陷阱 #84/#85）
+        // MusicBuddy 无独立 refresh 端点；配合 expires: 0，宿主永远不会走到这里。
+        // 重登/换号时把该账号的 thread 缓存清掉：新 token 复用旧 threadId，
+        // 上游会把它当成别人的会话。
+        if (creds.accountId) {
+          const prefix = `${creds.accountId}\u0000`
+          for (const k of [...threadCache.keys()]) if (k.startsWith(prefix)) threadCache.delete(k)
+        }
         return undefined
       },
 
-      // 签到：MusicBuddy 没有独立签到端点——每日 1000 积分在「真实登录接口调用那一刻」
-      // 由服务端自动发（见 evidence/features.md §6.2 + auth-points.md §3.6 登录态实测）。
-      // 插件持有的是长期 token，每天调 checkin 时并没有重新登录，所以不能谎报 claimed/done。
-      // 正确做法：查 consumptions 流水，按北京时间判断今天是否真有「每日登录」入账：
-      //   有 → done（真的到账了）；没有 → captcha（需用户去官网登录一次，插件无法代领）。
-      // 实测依据（2026-12-08）：流水仅 1 条 GRANT（首次登录 +10000），无任何 DAILY_LOGIN
-      // +1000 记录，余额 9910=10000-模型扣费，证明旧实现读静态规则报「已发放」是虚报。
-      async checkin(getAuth) {
-        let creds
-        try { creds = credsOf(await getAuth()) } catch {
-          return { outcome: "failed", message: "读取登录态失败" }
-        }
-        if (!creds.token) return { outcome: "inactive", message: "未登录 MusicBuddy" }
-        try {
-          // 北京时间今天（magpie checkin 按北京时间，一天一次）
-          const today = new Intl.DateTimeFormat("en-CA", {
-            timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
-          }).format(new Date()) // YYYY-MM-DD
-          const res = await fetch(`${API_BASE}${P_POINTS_CONSUMPTIONS}?pageNo=1&pageSize=100`, {
-            headers: authH(creds), signal: AbortSignal.timeout(numOption("timeoutMs", 15000)),
-          })
-          const { doc, ok, expired, missingAccountId } = await parseMb(res)
-          if (missingAccountId) return { outcome: "failed", message: "缺少 X-Account-Id（账号 ID），请重新登录以补全" }
-          if (expired) return { outcome: "inactive", message: "登录已失效，请重新登录" }
-          if (!ok) return { outcome: "failed", message: "读取积分流水失败" }
-          const items = doc?.data?.items ?? []
-          // 今天的「每日登录」入账：GRANT + 正积分 + title 含"每日登录" + 北京时间今天
-          const daily = items.find((x) => {
-            if (x?.entryType !== "GRANT" || !(Number(x?.pointDelta) > 0)) return false
-            const t = String(x?.title ?? "")
-            if (!/每日登录/.test(t)) return false
-            const when = String(x?.occurredTime ?? x?.businessDate ?? "")
-            return when.startsWith(today)
-          })
-          if (daily) {
-            return {
-              outcome: "done",
-              credit: Number(daily.pointDelta) || 0,
-              message: `今日每日登录奖励 ${daily.pointDelta} 积分已到账（MusicBuddy 登录即发，无手动签到）。`,
-            }
+      // 从文件导入账号：每行 `token<TAB>accountId`，也接受 JSON 数组。
+      // 契约：返回 sign-in 结果的数组（或单个），每条成功都按一次登录保存。
+      importFrom: "每行一个账号，格式：token<TAB>accountId（也接受 JSON 数组）",
+      importFroms: { zh: "每行一个账号，格式：token<TAB>accountId（也接受 JSON 数组）" },
+
+      async import(texts, { signal } = {}) {
+        const out = []
+        for (const text of Array.isArray(texts) ? texts : [texts]) {
+          const raw = String(text ?? "").trim()
+          if (!raw) continue
+
+          let rows = []
+          if (raw.startsWith("[")) {
+            try {
+              rows = JSON.parse(raw).map((r) => [String(r?.token ?? r?.access ?? ""), String(r?.accountId ?? "")])
+            } catch { rows = [] }
+          } else {
+            rows = raw.split(/\r?\n/)
+              .map((l) => l.trim())
+              .filter(Boolean)
+              .map((l) => l.split(/\t|\s*,\s*|\s{2,}/).map((x) => String(x ?? "").trim()))
           }
-          // 今天没有入账记录：不能谎报。返回 captcha 让 magpie 提示用户去官网登录领取。
-          return {
-            outcome: "captcha",
-            message: "今日每日登录 1000 积分尚未到账：MusicBuddy 无手动签到接口，需打开官网登录一次才会自动发放，插件无法代领。",
+
+          if (!rows.length) { out.push({ type: "failed", error: "文件里没有可识别的账号" }); continue }
+
+          for (const [tokenRaw, accountRaw] of rows) {
+            if (signal?.aborted) break
+            const token = String(tokenRaw ?? "").replace(/^token:/i, "").replace(/^Bearer\s+/i, "").trim()
+            const accountId = String(accountRaw ?? "").replace(/\D/g, "")
+            if (!token) { out.push({ type: "failed", error: "空 token" }); continue }
+            if (!accountId) { out.push({ type: "failed", error: "缺 accountId —— 没有它 AG-UI 一律 401" }); continue }
+            const v = await verifyToken(token, accountId)
+            out.push(v.ok ? successOf(v.creds) : { type: "failed", error: v.reason })
           }
-        } catch (e) {
-          return { outcome: "failed", message: `检查签到失败：${e?.message ?? e}` }
         }
+        return out
       },
 
       async loader(getAuth) {
@@ -383,77 +524,241 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
           headers: {},
           async fetch(input, init) {
             const req = input instanceof Request ? input : null
+            const url = String(req?.url ?? input ?? "")
+            const signal = init?.signal ?? req?.signal
+
+            // 只接管 chat/completions。宿主可能拿这个 loader 去打别的端点
+            // （模型列表、embeddings、responses…），一律当 chat 处理会得到
+            // 一堆无法解释的错误 —— 明确回 501，比乱答强。
+            const path = (() => { try { return new URL(url, API_BASE).pathname } catch { return "" } })()
+            if (path && !path.endsWith("/chat/completions")) {
+              return errorResponse(
+                `MusicBuddy 插件只提供 chat/completions，不提供 ${path}`,
+                CODES.notImplemented,
+              )
+            }
+
             let body = init?.body
             if (body == null && req) body = await req.clone().text()
             const headers = new Headers(init?.headers ?? req?.headers ?? {})
-            // sessionID 多来源兜底：chat.headers 钩子 → init → req → magpie 常见头（bug B4）
-            const sessionID = headers.get("x-musicbuddy-session-id") ||
-              headers.get("x-magpie-session-id") || headers.get("x-session-id") ||
-              (typeof init?.sessionID === "string" ? init.sessionID : "") || ""
-            if (!sessionID) log("sessionID 未注入：AG-UI thread 将用 default 键，可能跨会话共用", "warn")
-            return handleChat(getAuth, { headers, body, sessionID })
+            const sessionID = headers.get("x-musicbuddy-session-id") || ""
+            // 宿主放弃这一轮时 abort 的是 init.signal，必须一路带到上游
+            return handleChat(getAuth, { headers, body, sessionID, signal })
           },
         }
       },
 
-      async usage(getAuth) {
+      async usage(getAuth, _provider, opts = {}) {
+        // 契约：宿主放弃读取时会把 signal 交进来，上游读要能停
+        const signal = opts?.signal
+        // asked / printOnly 表示是用户主动点的刷新：那种不吃缓存
+        const asked = opts?.asked === true || opts?.printOnly === true
         let creds
         try { creds = credsOf(await getAuth()) } catch {
           return { error: "读取登录态失败", windows: [], signIn: "kept" }
         }
         if (!creds.token) return { error: "未登录", windows: [], signIn: "expired" }
+        if (!creds.accountId) {
+          return { error: "登录态缺账号 ID（X-Account-Id），请重新登录", windows: [], signIn: "kept" }
+        }
+        const uKey = `${creds.accountId || creds.uid}`
+        if (!asked) {
+          const hit = usageCache.get(uKey)
+          if (hit && Date.now() - hit.at < hit.ttl) return hit.value
+        }
+
         try {
           const res = await fetch(`${API_BASE}${P_POINTS_CURRENT}`, {
-            headers: authH(creds), signal: AbortSignal.timeout(10_000),
+            headers: mbHeaders(creds.token, creds.accountId),
+            signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
           })
-          const { doc, ok, expired, code, missingAccountId } = await parseMb(res)
-          if (missingAccountId) return { error: "缺少 X-Account-Id（账号 ID），请重新登录以补全", windows: [], signIn: "kept" }
+          const { doc, ok, expired, missingAccount, code } = await parseMb(res)
+          if (missingAccount) {
+            return { error: "上游不认这个账号 ID（X-Account-Id），请重新登录导入", windows: [], signIn: "kept" }
+          }
           if (expired) return { error: `登录失效（code ${code}）`, windows: [], signIn: "expired" }
           if (!ok) return { error: `额度读取失败（code ${code}）`, windows: [], signIn: "kept" }
-          // 实测响应：data.{availablePoints, frozenPoints, totalPoints}（PR #1 数据点，已采纳）
-          const points = doc?.data?.availablePoints ?? doc?.data?.balance ?? doc?.availablePoints ?? doc?.data?.points ?? 0
-          const total = Number(doc?.data?.total ?? doc?.data?.totalPoints ?? 0)
-          const frozen = Number(doc?.data?.frozenPoints ?? 0)
-          const avail = Number(points ?? 0)
-          // 积分倍率落地：把真实计费账本带进卡片（本次运行累计消耗，来自 run_billing_summary）
-          const bill = billingSnapshot()
-          const windows = [{
-            name: "积分余额",
-            used: total > 0 ? Math.round(((total - avail) / total) * 10000) / 100 : 0,
-            display: total > 0
-              ? `剩余 ${avail} / ${total} 积分${frozen > 0 ? `（冻结 ${frozen}）` : ""}`
-              : `剩余 ${avail} 积分`,
-            unit: "积分",
-            amount: avail,
-            limit: total || undefined,
-            aside: total <= 0,
-          }]
-          if (bill.runs > 0) {
-            windows.push({
-              name: "本次运行消耗",
-              used: 0,
-              display: `已结算 ${bill.total} 积分 · ${bill.runs} 次调用`,
-              unit: "积分",
-              amount: bill.total,
-              aside: true, // 不参与路由排序（低余额信号只由主窗口给）
-            })
+
+          // 响应形状实测（2026-12-08）：data.{availablePoints,frozenPoints,totalPoints,productId}
+          // 注意：没有 currentPlanName，也没有冻结积分的解冻时间。plan 得另打 user/info。
+          const data = doc?.data ?? {}
+          const availRaw = data.availablePoints ?? data.balance ?? data.points
+          const has = availRaw !== undefined && availRaw !== null && Number.isFinite(Number(availRaw))
+          const avail = has ? Number(availRaw) : 0
+          const frozen = Number(data.frozenPoints ?? 0)
+
+          // 额度卡的主窗口。优先用「今日消耗 / 今日起始池」的数量型窗口 ——
+          // 只有这样才有进度条（契约里没有 used 的窗口是 text-only，路由也不计入）。
+          // 分母是「当前余额 + 今日已消耗」，不是「每日发放 1000」：实测每日发放只是
+          // 每天送的分，用户实际从累计余额里扣，拿 1000 当分母会算出「已用 180%」。
+          let todayWin = null
+          if (has) {
+            // 今日消耗要翻页（每次最多 5 页 × 100 条），比余额贵得多。
+            // 单独缓存 60 秒：额度卡刷新时不该每次都翻页。
+            const tKey = `daily|${creds.accountId}`
+            let t = dailyCache.get(tKey)
+            // asked（用户点了刷新）不吃缓存，否则点了没反应
+            if (asked || !t || Date.now() - t.at > DAILY_TTL_MS) {
+              const got = await todayConsumption(creds.token, creds.accountId, { signal })
+              if (got) { t = { at: Date.now(), value: got }; dailyCache.set(tKey, t) }
+              else t = null
+            }
+            if (t) todayWin = dailyUsageWindow({ spent: t.value.spent, balance: avail, truncated: t.value.truncated })
           }
-          return {
-            plan: String(doc?.data?.currentPlanName ?? doc?.data?.plan ?? "MusicBuddy"),
-            user: creds.uid,
-            balance: `${avail} 积分`,
+
+          // 主窗口是进度条（今日消耗占今天起始池的比例）；
+          // 余额单独一条钱包型窗口 —— 进度条看的是「今天烧了多少」，余额看的是「还有多少」，
+          // 两条都是用户要的信息，合并成一条会丢一个。
+          const windows = todayWin
+            ? [
+                todayWin,
+                { name: "积分余额", balance: Math.max(0, avail), unit: "积分", display: `剩余 ${avail}` },
+              ]
+            : has
+              // 拿不到今日消耗（接口失败）时退回纯钱包型：只给余额，不编分母
+              ? [{ name: "积分余额", balance: Math.max(0, avail), unit: "积分", display: `剩余 ${avail}` }]
+              : [{ name: "积分余额", used: 0, aside: true, display: "上游没有返回余额", unit: "积分" }]
+
+          // 冻结积分单独一条窗口：它会在某个时间点解冻，与本条不是同一笔钱。
+          // 上游不给解冻时间（实测无该字段），所以只报数额，不编 runsOutAt。
+          if (Number.isFinite(frozen) && frozen > 0) {
+            windows.push({ name: "冻结积分", balance: frozen, unit: "积分", display: `冻结 ${frozen}` })
+          }
+
+          const out = {
+            plan: await planOf(creds, signal),
+            user: creds.displayName || creds.uid,
+            // 顶层 balance 只认字符串
+            balance: has ? `${avail} 积分` : "",
             windows,
             signIn: "kept",
+            // 卡片按钮：id 必须出现在这次 reading 里，否则宿主拒绝执行
+            actions: [
+              { id: "points", label: "查消费明细" },
+              { id: "invite", label: "邀请页" },
+            ],
+          }
+          usageCache.set(uKey, { at: Date.now(), ttl: USAGE_OK_MS, value: out })
+          return out
+        } catch (e) {
+          const fail = { error: `额度读取失败：${e?.message ?? e}`, windows: [], signIn: "kept" }
+          usageCache.set(uKey, { at: Date.now(), ttl: USAGE_FAIL_MS, value: fail })
+          return fail
+        }
+      },
+
+      /** 卡片按钮。宿主只执行这次 usage() 里声明过的 id。 */
+      async action(getAuth, _provider, { id, signal } = {}) {
+        if (id === "invite") return { url: INVITE_URL, message: "已在浏览器打开邀请页" }
+        if (id !== "points") return { message: `未知按钮：${String(id)}` }
+
+        let creds
+        try { creds = credsOf(await getAuth()) } catch { return { message: "读取登录态失败" } }
+        if (!creds.token || !creds.accountId) return { message: "未登录" }
+
+        try {
+          const res = await fetch(`${API_BASE}${P_POINTS_CONSUMPTIONS}?page=1&pageSize=3`, {
+            headers: mbHeaders(creds.token, creds.accountId),
+            signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
+          })
+          const { doc, ok, code } = await parseMb(res)
+          if (!ok) return { message: `消费明细读取失败（code ${code}）` }
+          // 响应对应实测（2026-12-08）：data.{total, pageNo, pageSize, items[]}
+          //   items[].{consumptionId, title, pointDelta, entryType, displayDelta, balanceAfter, occurredTime}
+          const items = doc?.data?.items ?? doc?.data?.list ?? doc?.data?.records ?? []
+          const total = Number(doc?.data?.total ?? 0)
+          if (!Array.isArray(items) || !items.length) return { message: "还没有消费记录" }
+          const last = items[0]
+          const delta = Number(last.pointDelta ?? last.displayDelta ?? 0)
+          const what = String(last.title ?? "对话")
+          const after = Number(last.balanceAfter)
+          const when = String(last.occurredTime ?? "")
+          const tail = Number.isFinite(after) ? `，余额 ${after}` : ""
+          return {
+            message: `共 ${total} 条。最近一条：${what} ${delta < 0 ? `消耗 ${-delta}` : `增加 ${delta}`} 积分${tail}${when ? `（${when}）` : ""}`,
           }
         } catch (e) {
-          return { error: `额度读取失败：${e?.message ?? e}`, windows: [], signIn: "kept" }
+          return { message: `消费明细读取失败：${e?.message ?? e}` }
+        }
+      },
+
+      /**
+       * 签到。MusicBuddy 没有独立的签到端点 —— 每日积分由服务端在登录成功后自动发放
+       * （/api/points/reward-rules 实测：FIRST_LOGIN 10000 分/30 天，DAILY_LOGIN 1000 分/1 天）。
+       * 没有可按的按钮，如实回 inactive：回 claimed 是编，回 failed 是谎报故障。
+       */
+      async checkin(getAuth, _provider, opts = {}) {
+        const signal = opts?.signal
+        let creds
+        try { creds = credsOf(await getAuth()) } catch {
+          return { outcome: "failed", message: "读取登录态失败" }
+        }
+        if (!creds.token) return { outcome: "inactive", message: "未登录 MusicBuddy" }
+        if (!creds.accountId) return { outcome: "failed", message: "缺少 X-Account-Id（账号 ID），请重新登录以补全" }
+
+        // MusicBuddy 没有手动签到接口：每日积分在**打开官网登录**时由服务端发放。
+        // 所以这里不谎报 claimed/done —— 去消费流水里核实今天到底有没有真实的入账。
+        try {
+          const today = new Intl.DateTimeFormat("en-CA", {
+            timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
+          }).format(new Date())   // YYYY-MM-DD（magpie 的 checkin 也按北京时间一天一次）
+
+          const res = await fetch(`${API_BASE}${P_POINTS_CONSUMPTIONS}?page=1&pageSize=100`, {
+            headers: mbHeaders(creds.token, creds.accountId),
+            signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
+          })
+          const { doc, ok, expired, missingAccount } = await parseMb(res)
+          if (missingAccount) return { outcome: "failed", message: "缺少 X-Account-Id（账号 ID），请重新登录以补全" }
+          if (expired) return { outcome: "inactive", message: "登录已失效，请重新登录" }
+          if (!ok) return { outcome: "failed", message: "读取积分流水失败" }
+
+          const items = doc?.data?.items ?? []
+          // 今天的「每日登录」入账：GRANT + 正分 + title 含「每日登录」+ 北京时间今天
+          const daily = items.find((x) => {
+            if (x?.entryType !== "GRANT" || !(Number(x?.pointDelta) > 0)) return false
+            if (!/每日登录/.test(String(x?.title ?? ""))) return false
+            return String(x?.occurredTime ?? x?.businessDate ?? "").startsWith(today)
+          })
+          if (daily) {
+            return {
+              outcome: "done",
+              credit: Number(daily.pointDelta) || 0,
+              message: `今日每日登录奖励 ${daily.pointDelta} 积分已到账（MusicBuddy 登录即发，无手动签到）。`,
+            }
+          }
+          // 今天没有入账：不谎报。captcha 让宿主提示用户去官网登录一次，插件代领不了。
+          return {
+            outcome: "captcha",
+            message: "今日每日登录积分尚未到账：MusicBuddy 无手动签到接口，需打开官网登录一次才会自动发放。",
+          }
+        } catch (e) {
+          return { outcome: "failed", message: `检查签到失败：${e?.message ?? e}` }
         }
       },
     },
   }
 }
 
+/**
+ * 读会员等级。points/current 不返回 plan，user/info 有 vipName（实测「免费版」）。
+ * 读不到就用中性说法，不编。
+ */
+async function planOf(creds, signal) {
+  try {
+    const res = await fetch(`${API_BASE}/user/info`, {
+      headers: mbHeaders(creds.token, creds.accountId),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(8_000)]) : AbortSignal.timeout(8_000),
+    })
+    const { doc, ok } = await parseMb(res)
+    if (!ok) return "MusicBuddy"
+    const d = doc?.data ?? {}
+    return String(d.vipName ?? d.currentPlanName ?? (d.isVip ? "会员" : "免费版"))
+  } catch {
+    return "MusicBuddy"
+  }
+}
+
 export const _internal = {
   PROVIDER, credsOf, recordOf, successOf, errorResponse, snapshotModels,
-  openaiToAgui, threadCache, verifyToken, threadCacheGet, threadCacheSet, threadCacheDelete,
+  openaiToAgui, threadCache, verifyToken, CODES, codeOfStatus,
 }

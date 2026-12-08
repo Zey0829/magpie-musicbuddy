@@ -1,112 +1,107 @@
 # magpie-musicbuddy
 
-MusicBuddy（腾讯音乐 AI 音乐创作平台，`https://www.musicbuddy.cn`）的 magpie 反代插件。
+把腾讯音乐 AI 创作平台 [MusicBuddy](https://www.musicbuddy.cn) 的对话能力接进 magpie，
+让 Claude Desktop 这类宿主把 MusicBuddy 当成一个模型供应商来用。
 
-基于对前端 bundle 的完整逆向（174 端点、AG-UI 协议、鉴权头、登录方式、积分/活动机制），把 MusicBuddy 的对话能力接入 magpie 的 OpenAI 兼容接口。
+**能干什么**：用 MusicBuddy 的 7 个聊天模型读写纯文本对话，积分按平台规则扣。
+**不能干什么**：不收图片和文件，不做客户端工具调用，不生成音乐。下面逐条写清。
 
-## 逆向依据
+## 能力边界
 
-| 文档 | 内容 |
+| 项 | 情况 |
 |---|---|
-| `../../evidence/api-map.md` | 174 条端点全表（登录/创作/积分/邀请/发行/签约等） |
-| `../../evidence/agui-protocol.md` | AG-UI 协议（chat/run-stream/models/sessions/SSE 事件） |
-| `../../evidence/features.md` | 创作功能请求体、签到/每日积分机制、邀请活动字段 |
-| `../../evidence/auth-points.md` | 登录方式、积分规则、活动端点 |
-| `../../evidence/login-flow.md` | OAuth/MCP 授权链路（如已交付） |
+| 输入 | 只接受纯文本。`message.content` 必须是非空字符串，传图片数组直接 400 |
+| 附件 | 顶层 `attachments` 字段被上游**完全忽略**——传了图，模型明确回「没有附件节点」。插件把图片降级成一行占位文字 |
+| 工具调用 | 不支持。客户端 `tools` 会被收下但不注入模型提示，模型只调它自己服务端的 `skill_load` / `websearch`。插件声明 `tool_call: false` |
+| 音乐生成 | 不做。平台里 3 个 `category: music` 的作歌模型不进聊天列表 |
+| 签到 | 没有独立签到接口，每日积分在登录时自动发 |
 
-## 关键协议
+## 模型
 
-- **端点**：`POST /openapi/musicbuddy/api/agui/chat`（AG-UI），`GET /api/agui/models`
-- **鉴权头**：`tme-header-token: <token>` + `X-MusicBuddy-Client-Version: 20261204T111152301Z`
-- **token 来源**：登录后 localStorage `musicBuddyHeaderToken`
-- **协议翻译**：OpenAI `chat/completions` → AG-UI `{threadId,runId,messages,state,tools,context,forwardedProps}`；AG-UI SSE（`TEXT_MESSAGE_CONTENT.delta` 等）→ OpenAI `chat.completion.chunk`
+平台目录 15 条、10 个唯一 id；同一个 id 会同时挂在 `text` 和 `lyrics` 两个类目下，按 id 去重后
+能聊天的是 **7 个**（10 减 3 个 music 类作歌模型）。全部上下文窗口 1,048,576 tokens，输出上限 32,768。
 
-### 积分倍率与真实计费（0.1.1 落地）
+| 厂商 | 模型 | 单价倍数 |
+|---|---|---|
+| DeepSeek | DeepSeek V4.1 Flash | 0.1× |
+| 智谱 | GLM-5.3 | 0.6× |
+| 智谱 | GLM-5.3 Flash | 0.12× |
+| 月之暗面 | Kimi-K3.1 Pro | 1.86× |
+| 月之暗面 | Kimi-K2.8 Preview | 0.9× |
+| 腾讯音乐 | 词海 | 0.1× |
+| 腾讯音乐 | 文曲 | 0.1× |
 
-服务端按输入 token × 模型倍率计费，插件把三处都做进去了：
+**每次调用的输入 token 基线约 26,100。** 这部分是平台在服务端注入的自己的系统提示，不是插件加的，
+发 1 个字也是这个数。后果有两个：1,048,576 的窗口里实际能用的少 26,100 左右；宿主看到的
+`prompt_tokens` 一直偏大属于正常，不用去「优化」它。
 
-1. **模型倍率徽章**：`/api/agui/models` 的 `costMultiplier` → magpie 标准 `rate` 字段（`x0.10` 两位小数），GUI 渲染成浅灰徽章 `0.10×`；`limit.context` 渲染 `1M`，与 magpie 其他插件（freepi）徽章样式一致。名字里不再手写倍率文本，避免重复。`costMultiplier` 前端只做展示，不参与客户端计费（源码 GDe() 实证）。
-2. **真实扣分进 usage**：AG-UI CUSTOM 事件 `musicbuddy.run_billing_summary`（value: `{status,chargedPoints,frozenPoints,breakdown:{agentModelPoints,toolModelPoints,toolPoints},updatedAt}`）→ OpenAI `usage.charged_points` / `completion_tokens`（不再写死 0）。计费等式 `chargedPoints === agentModelPoints+toolModelPoints+toolPoints`，**settle 帧优先于 pending**，持续监听整条 SSE（不绑 RUN_FINISHED）。
-3. **计费账本进卡片**：`usage()` 增加「本次运行消耗」窗口（已结算 N 积分 · M 次调用），数据来自 `run_billing_summary` 真实结算，跨全局共享（兼容 magpie 双队列）。
+## 登录
 
-实测（真实 token）：流式与非流式 chat 均返回 `charged_points:1`、`billing_status:"settled"`；余额 9899→9898 与扣分闭合。倍率徽章实测（0.1.2）：`ds-v4.1-flash → rate x0.10 → 0.10×`、`k3.1-pro → x1.86 → 1.86×`、`glm-5.3 → x0.60`，均带 `limit.context=1048576 → 1M`；无 `costMultiplier` 的 mureka 不显示倍率徽章。
+两种方式，任选一种：
 
-## 登录方式
+**浏览器登录（推荐）**：插件拉起一个隔离的 Chromium，通过 CDP 读 localStorage，自动抓 token 和 accountId。
 
-1. **粘贴访问令牌**（推荐）：登录 musicbuddy.cn 后 F12 → Application → Local Storage → 复制 `musicBuddyHeaderToken`
-2. **手机号 + 验证码**：需先过腾讯滑块（aid=25204103），纯接口调用可能要求 `ticket`/`randstr`
-3. **浏览器登录**：宿主抓 token 后回传（可选）
+**粘贴令牌**：在 musicbuddy.cn 登录后 F12 → Application → Local Storage，复制两个键。
 
-平台另有 QQ OAuth（client_id=1905540601，state 见 qq-login bundle）、微信快捷登录（`wx/quickAppLogin`，无 appid 在前端）、微信扫码（`getReqId?businessType=wxlogin` → `createMpQRCode` → `qrCode/login` 2s 轮询）、独立 Passport OAuth（PKCE S256，client_id=`musicbuddy-web`，scope=`profile account`）——全部已逆向。
+| 键 | 内容 |
+|---|---|
+| `musicBuddyHeaderToken` | 访问 token |
+| `musicBuddyHeaderToken:account` | JSON，里面有 `accountId` |
 
-**OAuth 第三方接入结论**（login-re 实测）：平台有标准授权码+PKCE，但 redirect_uri 固定本域 `/musicbuddy/pages/oauth/callback`，无法注册第三方回调；MCP consent flow 由 WorkBuddy 客户端签发且强依赖浏览器 cookie+csrfToken+已绑手机号。因此**推荐"浏览器登录态复用"**：登录后从 localStorage 导出 `musicBuddyHeaderToken`，直接当 `tme-header-token` 用——这是本插件的主路径。
+**两个键都要。** 只给 token 时 `/user/info` 照样 200，但所有 AG-UI 对话和积分接口一律 401，
+提示 `X-Account-Id 必须为正整数`。这个 401 不是 token 过期，重登不解决，是少了第二个键。
 
-token 失效业务码：`090001`/`100007`/`040003` 或 HTTP401；**无 refresh 端点**，失效必须重登。
+**手机号 + 验证码走不通。** 平台的 `sendByPhoneVerify` 强制要求腾讯滑块（aid `25204103`）的
+`ticket` / `randstr`，实测回 code `010001`，纯接口调不了。
 
-## 积分/签到
+token 没有 refresh 端点，失效只能重登。插件因此不声明自动续期，免得宿主反复调一个永远不会成功的接口。
 
-**无独立签到接口**。每日登录积分由服务端在登录成功后自动发放：
-- `GET /api/points/reward-rules` 下发规则（scene: `FIRST_LOGIN` / `DAILY_LOGIN`）
-- `GET /api/message-popups` 推送奖励通知（`triggerType:"POINT_REWARD"`, `rewardPoints`, `validityDays`）
-- `GET /api/points/current` 查余额
+## 额度卡
 
-本插件的 `usage()` 拉 `points/current` 展示积分余额（含 `frozenPoints`），并叠加真实计费账本窗口。
+- 主窗口是进度条「今日消耗 X / Y · 剩余 N%」，分母 = 当前余额 + 今日已消耗。
+  每日送的 1000 分不作为分母——那是当天赠送的量，用户实际从累计余额里扣，拿它当分母会算出「已用 180%」。
+- 积分余额单独一条窗口，看还剩多少。
+- 冻结积分再单独一条：它会在某个时间点解冻，和余额不是同一笔钱。
+- 卡片上有两个按钮：查消费明细、邀请页。
+- 拿不到今日消耗时只显示余额，不编分母。
 
-## 健壮性（0.1.1 修复）
+每日积分在登录时由服务端自动发放，规则来自 `/api/points/reward-rules`：
+`DAILY_LOGIN` 1000 分/天，`FIRST_LOGIN` 10000 分/30 天。
 
-- **SSE body 空闲看门狗**：只有真实 `data` 事件续期，纯心跳/注释不续期，默认 45s（`sseIdleMs` 选项可调）——防上游只发心跳挂死（陷阱 #91 同款）。
-- **会话缓存 Promise 去重 + TTL + LRU**：同 sessionID 并发只建一次 AG-UI 会话，30min TTL、上限 500，防 threadId 串错与内存泄漏。
-- **403 不再误判掉登录**：仅 401 + 失效业务码判 `signIn:expired`；403 多为审核/限流/WAF，走 502/503 + kept，避免宿主写 lapsed 粘性标记（陷阱 #84）。
-- **SSE 兼容 CRLF** 分隔、跳过注释/心跳/`event:meta` 帧；RUN_ERROR/FINISHED 提前结束会 cancel 底层流。
-- 失效业务码集中到 `constants.mjs` 的 `isExpiredCode()`，单点维护。
-
-## 装配
+## 安装
 
 ```powershell
-# 1. 本地路径装插件（不触发 GitHub spec 的 sha 陷阱）
 magpie plugin add <此目录绝对路径>
-
-# 2. 登录（推荐粘贴 token）
 magpie plugin login musicbuddy
-
-# 3. 关键：打开 provider（add/login 后必做，否则 404）
 magpie provider on musicbuddy
+```
 
-# 4. 验证
+`magpie provider on musicbuddy` 是必做的一步，漏了会 404。另外，做过 `plugin off/on` 或重启过
+magpie 之后，要再跑一次这条命令。
+
+验证：
+
+```powershell
 magpie provider test musicbuddy
 magpie provider list
+magpie quota musicbuddy --json
 ```
 
-⚠️ 装配注意（来自 KNOWN_ISSUES）：
-- 不要随意停/重启 magpie（BUG #5）
-- `plugin off/on`、重启、`quota refresh` 后都要重跑 `magpie provider on musicbuddy`（陷阱 #6）
-- 改 profile 的 `package.json` 会重建 kernel 中断所有会话（陷阱 #81）——装插件本身通过 `magpie plugin add` 不直接改 profile package.json
+## 排错
 
-## 测试
+| 现象 | 原因 | 怎么办 |
+|---|---|---|
+| 能读到余额，但对话 401 | token 过期 | 重登 |
+| 读不到余额，但 `/user/info` 返 200 | 缺 `X-Account-Id` | 重登时连 `musicBuddyHeaderToken:account` 一起抓 |
+| 对话返回 `safety_revoke`（内容「生成异常」） | 会话创建失败，`threadId` 为空 | 看日志里会话创建那一步 |
+| 回答被截断，带 `upstream_timeout` | 上游的流断了 | 重试一次；反复出现看日志 |
 
-```powershell
-& "D:\DSH NEXT\Harness\dsh-home\dsh-runtimes\dsh-next-primary-runtime\dependencies\node\bin\node.exe" --test test.mjs
-```
+先跑 `magpie quota musicbuddy --json`：能读到余额，说明 token 和 `X-Account-Id` 都有效，问题在后面几步。
 
-36 项单测覆盖：凭据解析、AG-UI 请求转换、SSE 解析（CRLF/心跳）、流/非流翻译、**计费事件解析与 settle 优先**、**body 空闲看门狗**、**threadCache 去重**、**403 不标 expired**、**401 区分真过期 vs 缺 X-Account-Id**、**accountId 透传**、模型目录**倍率标签**、工厂契约、checkin 四场景。
+## 文件
 
-## 网关实测（0.1.1）
-
-```
-# 经本机网关 3425 打 musicbuddy/ds-v4.1-flash-official
-usage: {"prompt_tokens":26105,"completion_tokens":2,"total_tokens":26107,"charged_points":2,"billing_status":"settled"}
-```
-
-## 0.1.3：401 分类加固 + X-Account-Id 透传（issue #3）
-
-- **实测前提校正**：真实 token 对 `/user/info`、`/api/points/current`、`/api/agui/models` 带不带 `X-Account-Id`（正确/伪造/缺省）均返回 200 —— 本账号不强制该头（与已知结论一致）。但 issue #3 报告的「缺头 401」在部分账号/时段成立，故做无副作用加固。
-- **401 不再一律判过期**：`parseMb` 解析 body，点名 `X-Account-Id` 的 401 归为 `missingAccountId`（400/invalid_request），不再误标 `expired`——避免「缺账号 ID 却被判登录失效→反复登录死循环」。
-- **账号 ID 全链路透传**：浏览器登录从 `localStorage['musicBuddyHeaderToken:account'].accountId` 抓取；粘贴登录可从 `user/info` 兜底获取或手动填写；所有 AG-UI/points 请求自动带 `X-Account-Id`。
-- 验证：36 单测全绿（含 9 项 401 分类/透传回归），6 文件语法检查通过，真实 token E2E models/usage/chat 全 200。
-
-## 未解项
-
-- `state.model_selection` 的 category key（服务端按 `model_id` 自行决策，当前传空对象可用）
-- `/api/agui/chat` 是否要求特定 `client_protocol_version` / `forwardedProps.clientRuntime` 形状（当前值实测可用）
-- 倍率乘在 token 还是按次：前端无源码可判（计费在服务端），结合 `usedInputTokens` 与倍率分档推断为输入 token × 倍率
-- magpie 网关 `/v1/models` 不透传插件的 `model.name`，倍率标签在插件层可见、网关层仅显示 id（网关行为，非插件问题）
+| 文件 | 给谁看 |
+|---|---|
+| `README.md` | 用户（本文件） |
+| `AGENTS.md` | 改插件的人，含协议事实与维护红线 |
+| `CHANGELOG.md` | 版本变更 |

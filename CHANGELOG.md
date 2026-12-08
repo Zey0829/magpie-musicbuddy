@@ -1,0 +1,87 @@
+# Changelog
+
+## 0.1.4
+
+整合发布：把 PR #2（Zey0829，原标 0.2.0）的契约合规与正确性修复并入 0.1.3 主线，
+保留 0.1.3 的倍率 badge（rate 字段）、X-Account-Id 全链路透传与 401 分流。
+测试 62/62 通过；版本号按主线顺序取 0.1.4，不跳号。
+
+## 0.2.0
+
+### Fixed
+- **缺少或错误的 `X-Account-Id` 不再被报成「登录失效」**。`/user/info` 不需要这个头，所以
+  token 对、账号 ID 空或错时它照样 200，而随后每个 AG-UI 请求都是 401。旧代码把 HTTP 401
+  一律判成 `expired`，账号被标记、用户被送去重登——而重登拿到的 token 一样缺这个头，永远修不好。
+  现在按 401 的响应体分流：`missing_account_id`（400，附可执行的下一步）。
+- **`verifyToken` 现在会验账号 ID 本身**。给定 accountId 时再打一次 `points/current`
+  （这个端点确实要求该头），验不过当场拦下。只验 `/user/info` 会放行「登录成功但发不出消息」的登录态。
+- **断流不再伪装成正常结束**。上游没发 `RUN_FINISHED` 就断开时，旧代码翻成
+  `finish_reason: "stop"`，agent 以为答完了。现在发错误帧：`upstream_timeout` / `status 504`，
+  并说明是否收到过内容。
+- **`completion_tokens` 不再恒为 0**。上游只报 `usedInputTokens`，输出侧按收到的文本估算，
+  源码里写明这是估计值、不是上游事实。报 0 会让 agent 的上下文记账只算输入。
+- **`expires` 改为 0**。MusicBuddy 没有 refresh 端点，写未来时间会让宿主按 30s→30min 退避
+  反复调一个永远返回 `undefined` 的续期。
+- **音乐类模型（`category: "music"`）不再进 chat 列表**。`tme-standard` / `mureka_9.5` /
+  `mureka_8` 走的是作歌端点，选中即报错。平台目录 15 条 / 10 个唯一 id，能聊天的是 7 个。
+- **`costMultiplier` 统一转数字**。字符串会让宿主把 `rate` 当非法值丢掉，倍率胶囊变空。
+- **`metrics` 按数组读**。平台返回的是 `[{label, value}]`，旧代码读 `metrics.contextWindow`
+  永远是 undefined。
+
+### Added
+- `auth.checkin`：如实回 `inactive`（平台无独立签到端点，每日积分在登录时自动发放）。
+- `auth.action`：卡片两个按钮，`points` 读消费明细、`invite` 开邀请页。
+  消费明细字段为 `data.items[].{title, pointDelta, balanceAfter, occurredTime}`。
+- `auth.import`：从文件导入账号，接受 `token<TAB>accountId` 行或 JSON 数组。
+- `registry-entry.json`、`src/errors.mjs`（状态码 + code + message 三件齐全）、`CHANGELOG.md`、标准 MIT `LICENSE`。
+- `scripts/contract-diff.mjs`：magpie 升级后比对内嵌插件契约有无变化。
+- CI：单测 + 语法检查 + 模块可加载。
+
+### Changed
+- 模型条目同时写两套形状：config 路径读 `limit.context` / `limit.output`，
+  `provider.models` 路径原样当 Model 用。1,048,576 的窗口与 `rate` 倍率现在能到模型列表。
+- 积分报成钱包型窗口（`balance`，无 `used` / `limit`），不再画永远「剩余 100%」的假进度条。
+  冻结积分单独一条窗口（它会在某时解冻，与余额不是同一笔钱）。
+- `plan` 读 `/user/info` 的 `vipName`（实测「免费版」），不再是兜底字符串。
+- `maxConcurrency` 2 → 8（站点账号行显示的额度）。
+- 会话缓存的键锚在 `accountId + 会话 id` 上（旧键用 token 前缀 + 会话 id，重登后旧条目永不淘汰）；
+  上限 500 条、30 分钟 TTL；重登时清掉该账号的 thread。
+- 浏览器登录的清理在 Windows 用 `taskkill /T /F`：`child.kill()` 只结束启动器，
+  Chromium 子进程会活下来占住 profile 目录。
+
+### Removed
+- 自持备份 `~/.cache/magpie/musicbuddy-auth-*.json`。那个目录属于 magpie（插件只读），
+  且它在 `plugin-auth.json` 之外多留一份明文 token，退出登录清不掉。
+- 未使用的导入与常量（`SESSION_TTL_MS`、`readBackup`、`P_POINTS_RULES`、`P_REFERRAL_OVERVIEW`）。
+
+### Not verified
+- 工具调用链路：上游接受客户端 `tools`，但不注入模型提示（实测传 `get_weather` 后模型
+  仍只调服务端自己的工具）。插件声明 `tool_call: false`，不把服务端工具事件翻成 `tool_calls`。
+- 附件通道：AG-UI 是否接受图片内容块未做探针。
+- 超长会话下的缓存淘汰。
+
+### 合并上游 main（0.1.1~0.1.3）
+
+从上游吸收：
+- **计费账本**：`recordBilling` / `billingSnapshot` / `chargedPointsOf`，从
+  `musicbuddy.run_billing_summary` 事件读真实 `chargedPoints`，写进
+  `usage.charged_points` 与 `billing_status`。账本挂 `globalThis` ——
+  宿主可能在同一进程加载两份插件模块，模块级变量会分裂。
+- **SSE 看门狗只认真实 data 帧续期**：纯心跳也会让 `read()` 返回，按字节续期的话，
+  上游挂死但持续发心跳的流永远不会触发看门狗。
+- **提前 break 时取消底层流**：不留半开连接，否则上游继续算、继续扣积分。
+- **`checkin` 改为核实真实入账**：读消费流水找北京时间今天的「每日登录」GRANT，
+  有就回 `done` 带真实数额，没有回 `captcha` 提示去官网登录一次。
+- **并发会话去重**：同一会话的多条请求同时进来只建一个上游会话。
+- 新常量 `P_POINTS_REWARD_RULES` / `P_POINTS_EXPIRATIONS` / `P_REFERRAL_BIND` /
+  `CAMPAIGN_KEY` / `EXPIRED_CODES` / `isExpiredCode` / `SSE_BODY_IDLE_MS` /
+  `THREAD_CACHE_TTL_MS` / `THREAD_CACHE_MAX`。
+- 401 的账号头投诉正则宽化，中英文两种写法都认。
+- 采用上游的官方 PNG 图标。
+
+保留本分支（上游仍缺）：内容压成字符串、工具历史压进正文、无 sessionID 时按首条
+消息哈希分会话、今日消耗进度条、厂商 family 分组、错误词表与脱敏、取消信号全链路、
+`Retry-After`、非 chat 端点回 501、`expires: 0`、删除自持备份、scripts 与 CI。
+
+## 0.1.0
+- 首个可用版本：浏览器/粘贴登录、AG-UI 对话、模型目录、积分余额。
