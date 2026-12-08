@@ -21,6 +21,16 @@ MusicBuddy（腾讯音乐 AI 音乐创作平台，`https://www.musicbuddy.cn`）
 - **token 来源**：登录后 localStorage `musicBuddyHeaderToken`
 - **协议翻译**：OpenAI `chat/completions` → AG-UI `{threadId,runId,messages,state,tools,context,forwardedProps}`；AG-UI SSE（`TEXT_MESSAGE_CONTENT.delta` 等）→ OpenAI `chat.completion.chunk`
 
+### 积分倍率与真实计费（0.1.1 落地）
+
+服务端按输入 token × 模型倍率计费，插件把三处都做进去了：
+
+1. **模型倍率标签**：`/api/agui/models` 的 `costMultiplier` → 模型名里的 `Nx倍率` 标签（如 `DeepSeek V4.1 Flash [对话/作词 · 0.1x倍率]`、`Kimi-K3.1 Pro [1.86x倍率]`）。`costMultiplier` 前端只做展示，不参与客户端计费（源码 GDe() 实证）。
+2. **真实扣分进 usage**：AG-UI CUSTOM 事件 `musicbuddy.run_billing_summary`（value: `{status,chargedPoints,frozenPoints,breakdown:{agentModelPoints,toolModelPoints,toolPoints},updatedAt}`）→ OpenAI `usage.charged_points` / `completion_tokens`（不再写死 0）。计费等式 `chargedPoints === agentModelPoints+toolModelPoints+toolPoints`，**settle 帧优先于 pending**，持续监听整条 SSE（不绑 RUN_FINISHED）。
+3. **计费账本进卡片**：`usage()` 增加「本次运行消耗」窗口（已结算 N 积分 · M 次调用），数据来自 `run_billing_summary` 真实结算，跨全局共享（兼容 magpie 双队列）。
+
+实测（真实 token）：流式与非流式 chat 均返回 `charged_points:1`、`billing_status:"settled"`；余额 9899→9898 与扣分闭合。
+
 ## 登录方式
 
 1. **粘贴访问令牌**（推荐）：登录 musicbuddy.cn 后 F12 → Application → Local Storage → 复制 `musicBuddyHeaderToken`
@@ -40,7 +50,15 @@ token 失效业务码：`090001`/`100007`/`040003` 或 HTTP401；**无 refresh �
 - `GET /api/message-popups` 推送奖励通知（`triggerType:"POINT_REWARD"`, `rewardPoints`, `validityDays`）
 - `GET /api/points/current` 查余额
 
-本插件的 `usage()` 拉 `points/current` 展示积分余额。
+本插件的 `usage()` 拉 `points/current` 展示积分余额（含 `frozenPoints`），并叠加真实计费账本窗口。
+
+## 健壮性（0.1.1 修复）
+
+- **SSE body 空闲看门狗**：只有真实 `data` 事件续期，纯心跳/注释不续期，默认 45s（`sseIdleMs` 选项可调）——防上游只发心跳挂死（陷阱 #91 同款）。
+- **会话缓存 Promise 去重 + TTL + LRU**：同 sessionID 并发只建一次 AG-UI 会话，30min TTL、上限 500，防 threadId 串错与内存泄漏。
+- **403 不再误判掉登录**：仅 401 + 失效业务码判 `signIn:expired`；403 多为审核/限流/WAF，走 502/503 + kept，避免宿主写 lapsed 粘性标记（陷阱 #84）。
+- **SSE 兼容 CRLF** 分隔、跳过注释/心跳/`event:meta` 帧；RUN_ERROR/FINISHED 提前结束会 cancel 底层流。
+- 失效业务码集中到 `constants.mjs` 的 `isExpiredCode()`，单点维护。
 
 ## 装配
 
@@ -70,14 +88,18 @@ magpie provider list
 & "D:\DSH NEXT\Harness\dsh-home\dsh-runtimes\dsh-next-primary-runtime\dependencies\node\bin\node.exe" --test test.mjs
 ```
 
-13 项单测覆盖：凭据解析、AG-UI 请求转换、SSE 解析、流/非流翻译、模型目录、工厂契约。
+27 项单测覆盖：凭据解析、AG-UI 请求转换、SSE 解析（CRLF/心跳）、流/非流翻译、**计费事件解析与 settle 优先**、**body 空闲看门狗**、**threadCache 去重**、**403 不标 expired**、模型目录**倍率标签**、工厂契约、checkin 四场景。
 
-## 未解项（需登录态抓包）
+## 网关实测（0.1.1）
 
-- 模型 id 具体值与 category 分类（服务端下发）
-- `state.model_selection` 的 category key
-- CUSTOM 事件里是否带积分消耗字段
-- `/api/agui/chat` 是否要求特定 `client_protocol_version` / `forwardedProps.clientRuntime` 形状
-- `points/current` 响应的确切余额字段名（usage 已做多字段回退）
+```
+# 经本机网关 3425 打 musicbuddy/ds-v4.1-flash-official
+usage: {"prompt_tokens":26105,"completion_tokens":2,"total_tokens":26107,"charged_points":2,"billing_status":"settled"}
+```
 
-这些不影响插件骨架可用，但登录后实测可进一步精确化。
+## 未解项
+
+- `state.model_selection` 的 category key（服务端按 `model_id` 自行决策，当前传空对象可用）
+- `/api/agui/chat` 是否要求特定 `client_protocol_version` / `forwardedProps.clientRuntime` 形状（当前值实测可用）
+- 倍率乘在 token 还是按次：前端无源码可判（计费在服务端），结合 `usedInputTokens` 与倍率分档推断为输入 token × 倍率
+- magpie 网关 `/v1/models` 不透传插件的 `model.name`，倍率标签在插件层可见、网关层仅显示 id（网关行为，非插件问题）

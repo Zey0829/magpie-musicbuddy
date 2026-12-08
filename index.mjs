@@ -12,6 +12,7 @@ import {
   STATIC_MODELS, SESSION_TTL_MS, DEFAULT_MAX_TOKENS, DEFAULT_MODEL,
   P_POINTS_CURRENT, P_POINTS_RULES, P_POINTS_CONSUMPTIONS,
   P_REFERRAL_OVERVIEW, P_CHAT, LOGIN_URL,
+  THREAD_CACHE_TTL_MS, THREAD_CACHE_MAX, SSE_BODY_IDLE_MS, isExpiredCode,
 } from "./src/constants.mjs"
 import {
   credsOf, recordOf, successOf, writeBackup, readBackup, mbHeaders,
@@ -19,6 +20,7 @@ import {
 } from "./src/credential.mjs"
 import {
   loadModels, createSession, openaiToAgui, translateAguiStream, translateAguiJson, uuid,
+  billingSnapshot,
 } from "./src/agui.mjs"
 import { browserTokenLogin } from "./src/browser-login.mjs"
 
@@ -38,7 +40,31 @@ function errorResponse(message, status = 500, code = CODES.upstreamError, { sign
 }
 
 // magpie 会话 ID → AG-UI threadId 缓存（避免每轮重建会话）
-const threadCache = new Map()
+// 存 Promise 去重并发（B1）+ createdAt TTL + LRU 上限：
+// - 同 sessionID 并发只 createSession 一次（Promise 共享）
+// - TTL 到期自动重建（服务端 thread 会过期）
+// - 上限 500 防长期内存泄漏
+const threadCache = new Map() // key -> { promise, at }
+function threadCacheGet(key) {
+  const hit = threadCache.get(key)
+  if (!hit) return undefined
+  if (Date.now() - hit.at > THREAD_CACHE_TTL_MS) {
+    threadCache.delete(key)
+    return undefined
+  }
+  // LRU：命中时移到末尾
+  threadCache.delete(key)
+  threadCache.set(key, hit)
+  return hit.promise
+}
+function threadCacheSet(key, promise) {
+  threadCache.delete(key)
+  threadCache.set(key, { promise, at: Date.now() })
+  while (threadCache.size > THREAD_CACHE_MAX) {
+    threadCache.delete(threadCache.keys().next().value)
+  }
+}
+function threadCacheDelete(key) { threadCache.delete(key) }
 
 export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
   const log = (message, level = "info") => {
@@ -62,14 +88,21 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
     }
   }
 
-  // ── 会话 threadId 复用 ────────────────────────────────────────────────────
+  // ── 会话 threadId 复用（Promise 去重 + TTL + LRU，bug B1）─────────────────
   async function threadFor(token, sessionID, fetchImpl) {
     const key = `${token.slice(0, 12)}:${sessionID || "default"}`
-    if (threadCache.has(key)) return threadCache.get(key)
+    const hit = threadCacheGet(key)
+    if (hit) return hit
     const state = { agent_id: "musicbuddy", client_protocol_version: CLIENT_VERSION }
-    const id = await createSession(token, state, fetchImpl)
-    threadCache.set(key, id)
-    return id
+    // 存 Promise：同 sessionID 并发只建一次会话，避免 threadId 被后者覆盖导致上下文串错
+    const p = createSession(token, state, fetchImpl)
+    threadCacheSet(key, p)
+    try {
+      return await p
+    } catch (e) {
+      threadCacheDelete(key) // 失败不缓存，下次重试
+      throw e
+    }
   }
 
   // ── chat 主处理 ───────────────────────────────────────────────────────────
@@ -116,22 +149,28 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
       return errorResponse(`网络错误：${e?.message ?? e}`, 503, CODES.upstreamUnavailable)
     }
 
-    if (upstream.status === 401 || upstream.status === 403) {
+    if (upstream.status === 401) {
       try { await upstream.body?.cancel?.() } catch {}
-      return errorResponse("上游判定登录失效", 401, CODES.signInRequired, { signIn: "expired" })
+      return errorResponse("上游判定登录失效（401）", 401, CODES.signInRequired, { signIn: "expired" })
+    }
+    if (upstream.status === 403) {
+      // bug B3：403 多为内容审核/限流/WAF/权限，不是鉴权失效。
+      // 一律标 expired 会写 lapsed 粘性标记（陷阱 #84/#85），凭据有效却显示「已退出登录」。
+      const detail = await upstream.text().catch(() => "")
+      return errorResponse(`上游拒绝（403）：${detail.slice(0, 300)}`, 403, CODES.upstreamError, { signIn: "kept" })
     }
     if (!upstream.ok) {
       const detail = await upstream.text().catch(() => "")
       return errorResponse(`上游 HTTP ${upstream.status}：${detail.slice(0, 300)}`, upstream.status, CODES.upstreamError)
     }
 
-    // 业务码 090001（HTTP200 但未登录）
+    // 业务码失效（HTTP200 但未登录）——集中判定（B9）
     const ct = upstream.headers?.get?.("content-type") ?? ""
     if (!ct.includes("event-stream")) {
       const text = await upstream.text().catch(() => "")
       try {
         const doc = JSON.parse(text)
-        if (["090001", "100007", "040003"].includes(String(doc?.code))) {
+        if (isExpiredCode(doc?.code)) {
           return errorResponse(`登录已失效（code ${doc.code}）`, 401, CODES.signInRequired, { signIn: "expired" })
         }
         if (doc?.success === false || doc?.ok === false) {
@@ -142,9 +181,10 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
       return new Response(text, { status: 200, headers: { "content-type": "application/json" } })
     }
 
+    const idleMs = numOption("sseIdleMs", SSE_BODY_IDLE_MS)
     return wantStream
-      ? translateAguiStream(upstream, { model, wantUsage: true })
-      : translateAguiJson(upstream, { model })
+      ? translateAguiStream(upstream, { model, wantUsage: true, sessionID, idleMs })
+      : translateAguiJson(upstream, { model, sessionID, idleMs })
   }
 
   return {
@@ -161,8 +201,11 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
     },
 
     "chat.headers": async (input, output) => {
-      const id = input?.model?.providerID ?? input?.provider?.info?.id
-      if (id !== PROVIDER || !input?.sessionID) return
+      const id = input?.model?.providerID ?? input?.provider?.info?.id ??
+        input?.model?.provider ?? input?.providerID ?? input?.provider?.id
+      if (id && id !== PROVIDER) return
+      if (!input?.sessionID) return
+      // 多形状兜底：确保 sessionID 注入到 loader.fetch 的 init.headers（bug B4）
       output.headers["x-musicbuddy-session-id"] = String(input.sessionID).slice(0, 128)
     },
 
@@ -191,6 +234,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
       options: [
         { key: "timeoutMs", label: "请求超时（毫秒）", description: "AG-UI 生成较慢，默认 180000。", default: 180_000 },
         { key: "loginTimeoutMs", label: "浏览器登录等待（毫秒）", description: "等待你完成登录的最长时间，默认 300000（5 分钟）。", default: 300_000 },
+        { key: "sseIdleMs", label: "SSE 正文空闲超时（毫秒）", description: "正文超过此时间无真实事件即中断，防上游只发心跳挂死，默认 45000。", default: SSE_BODY_IDLE_MS },
       ],
 
       methods: [
@@ -326,7 +370,11 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
             let body = init?.body
             if (body == null && req) body = await req.clone().text()
             const headers = new Headers(init?.headers ?? req?.headers ?? {})
-            const sessionID = headers.get("x-musicbuddy-session-id") || ""
+            // sessionID 多来源兜底：chat.headers 钩子 → init → req → magpie 常见头（bug B4）
+            const sessionID = headers.get("x-musicbuddy-session-id") ||
+              headers.get("x-magpie-session-id") || headers.get("x-session-id") ||
+              (typeof init?.sessionID === "string" ? init.sessionID : "") || ""
+            if (!sessionID) log("sessionID 未注入：AG-UI thread 将用 default 键，可能跨会话共用", "warn")
             return handleChat(getAuth, { headers, body, sessionID })
           },
         }
@@ -345,23 +393,39 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
           const { doc, ok, expired, code } = await parseMb(res)
           if (expired) return { error: `登录失效（code ${code}）`, windows: [], signIn: "expired" }
           if (!ok) return { error: `额度读取失败（code ${code}）`, windows: [], signIn: "kept" }
-          // 响应形状待登录态抓包确认：常见 availablePoints / balance / total
+          // 实测响应：data.{availablePoints, frozenPoints, totalPoints}（PR #1 数据点，已采纳）
           const points = doc?.data?.availablePoints ?? doc?.data?.balance ?? doc?.availablePoints ?? doc?.data?.points ?? 0
           const total = Number(doc?.data?.total ?? doc?.data?.totalPoints ?? 0)
+          const frozen = Number(doc?.data?.frozenPoints ?? 0)
           const avail = Number(points ?? 0)
+          // 积分倍率落地：把真实计费账本带进卡片（本次运行累计消耗，来自 run_billing_summary）
+          const bill = billingSnapshot()
+          const windows = [{
+            name: "积分余额",
+            used: total > 0 ? Math.round(((total - avail) / total) * 10000) / 100 : 0,
+            display: total > 0
+              ? `剩余 ${avail} / ${total} 积分${frozen > 0 ? `（冻结 ${frozen}）` : ""}`
+              : `剩余 ${avail} 积分`,
+            unit: "积分",
+            amount: avail,
+            limit: total || undefined,
+            aside: total <= 0,
+          }]
+          if (bill.runs > 0) {
+            windows.push({
+              name: "本次运行消耗",
+              used: 0,
+              display: `已结算 ${bill.total} 积分 · ${bill.runs} 次调用`,
+              unit: "积分",
+              amount: bill.total,
+              aside: true, // 不参与路由排序（低余额信号只由主窗口给）
+            })
+          }
           return {
             plan: String(doc?.data?.currentPlanName ?? doc?.data?.plan ?? "MusicBuddy"),
             user: creds.uid,
             balance: `${avail} 积分`,
-            windows: [{
-              name: "积分余额",
-              used: total > 0 ? Math.round(((total - avail) / total) * 10000) / 100 : 0,
-              display: total > 0 ? `剩余 ${avail} / ${total} 积分` : `剩余 ${avail} 积分`,
-              unit: "积分",
-              amount: avail,
-              limit: total || undefined,
-              aside: total <= 0,
-            }],
+            windows,
             signIn: "kept",
           }
         } catch (e) {
@@ -374,5 +438,5 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
 
 export const _internal = {
   PROVIDER, credsOf, recordOf, successOf, errorResponse, snapshotModels,
-  openaiToAgui, threadCache, verifyToken,
+  openaiToAgui, threadCache, verifyToken, threadCacheGet, threadCacheSet, threadCacheDelete,
 }

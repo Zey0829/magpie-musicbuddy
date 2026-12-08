@@ -6,7 +6,7 @@ import { join } from "node:path"
 import {
   PROVIDER, ORIGIN, API_BASE, PASSPORT_BASE, LOGIN_URL, CLIENT_VERSION,
   HEADER_TOKEN, P_SMS_SEND, P_MOBILE_LOGIN, P_CHECK_PHONE,
-  P_QQ_LOGIN, P_USER_INFO, P_WX_QUICK, SESSION_TTL_MS,
+  P_QQ_LOGIN, P_USER_INFO, P_WX_QUICK, SESSION_TTL_MS, isExpiredCode,
 } from "./constants.mjs"
 
 const BACKUP_DIR = join(homedir(), ".cache", "magpie")
@@ -90,8 +90,8 @@ export async function parseMb(res) {
   try { doc = await res.json() } catch { doc = null }
   const code = String(doc?.code ?? "")
   const ok = doc?.ok === true || doc?.success === true || code === "0"
-  // 登录失效业务码（login-re 实测 Wt 集合）：100007 / 040003 / 090001；HTTP401 同义
-  const expired = ["090001", "100007", "040003"].includes(code) || res.status === 401
+  // 登录失效业务码：集中到 constants.mjs 单一来源（bug B9），HTTP401 同义
+  const expired = isExpiredCode(code) || res.status === 401
   return { doc, ok, expired, code }
 }
 

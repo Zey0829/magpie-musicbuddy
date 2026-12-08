@@ -4,8 +4,42 @@ import { randomUUID, createHash } from "node:crypto"
 import {
   PROVIDER, API_BASE, AGUI_BASE, CLIENT_VERSION, DEFAULT_MODEL,
   P_MODELS, P_SESSION_CREATE, P_CHAT, P_RUN_STREAM,
+  SSE_BODY_IDLE_MS, isExpiredCode,
 } from "./constants.mjs"
 import { mbHeaders, parseMb } from "./credential.mjs"
+
+// 积分计费账本：跨双队列（网关 chat + GUI 测试各加载一份模块）共享，挂 globalThis（陷阱 #90 同款）
+// 仅累计 run_billing_summary 的真实 chargedPoints，不写盘、不含 token。
+const BILLING_KEY = "__musicbuddyBilling"
+const billingLedger = globalThis[BILLING_KEY] ??= { sessions: new Map(), total: 0, runs: 0 }
+export function recordBilling(sessionID, chargedPoints, model) {
+  if (!Number.isFinite(chargedPoints) || chargedPoints <= 0) return
+  billingLedger.total += chargedPoints
+  billingLedger.runs += 1
+  const key = String(sessionID || "default")
+  const prev = billingLedger.sessions.get(key) ?? { points: 0, runs: 0, model }
+  prev.points += chargedPoints
+  prev.runs += 1
+  prev.model = model
+  prev.at = Date.now()
+  billingLedger.sessions.set(key, prev)
+  // LRU 上限，防无限增长
+  if (billingLedger.sessions.size > 500) {
+    const oldest = billingLedger.sessions.keys().next().value
+    billingLedger.sessions.delete(oldest)
+  }
+}
+export function billingSnapshot() {
+  return { total: billingLedger.total, runs: billingLedger.runs, sessions: billingLedger.sessions.size }
+}
+/** 从 SSE 事件里提取真实扣分：settle 优先于 pending，同状态按 updatedAt 取新（F29） */
+export function chargedPointsOf(ev) {
+  if (ev?.type !== "CUSTOM" || ev.name !== "musicbuddy.run_billing_summary") return null
+  const v = ev.value ?? {}
+  const cp = Number(v.chargedPoints)
+  if (!Number.isFinite(cp) || cp < 0) return null
+  return { points: cp, status: String(v.status ?? ""), updatedAt: Number(v.updatedAt ?? 0) }
+}
 
 const uuid = () => randomUUID().replaceAll("-", "")
 const msgId = () => `message_${uuid()}`
@@ -32,17 +66,26 @@ export async function loadModels(token, fetchImpl = fetch) {
     ;(catsById[m.id] ??= new Set()).add(m.category || "")
   }
   const CAT_LABEL = { music: "作曲", text: "对话", lyrics: "作词" }
+  // 倍率标签：前端 GDe() 把 costMultiplier 渲染成 "Nx 倍率"（main.pretty.txt L11814/17427）。
+  // 插件把它带进模型名，让用户/路由在选模型时一眼看到贵贱（F29/F30）。
+  const multText = (v) => {
+    const n = Number(v)
+    return Number.isFinite(n) && n >= 0 ? `${Number(n.toFixed(2))}x` : ""
+  }
   const models = {}
   for (const m of doc.models) {
     if (!m?.id) continue
     const cats = [...(catsById[m.id] ?? [])].filter(Boolean)
     const tag = cats.map((c) => CAT_LABEL[c] || c).join("/")
     const base = m.label || m.id
+    const mult = multText(m.costMultiplier)
+    // 名字里带 [对话 · 0.1x]、[作曲] 等；magpie 模型下拉与 GUI 测试都显示这串
+    const badges = [tag, mult ? `${mult}倍率` : ""].filter(Boolean).join(" · ")
     // metrics 实测是 [{label,value}] 文字标签，读不到数字窗口；上下文用实测 SSE 自报值兜底
     const contextNum = Number(m.metrics?.contextWindow ?? m.metrics?.context ?? 0) || 1048576
     models[m.id] = {
       id: m.id,
-      name: tag ? `${base} [${tag}]` : base,
+      name: badges ? `${base} [${badges}]` : base,
       context: contextNum,
       maxTokens: Number(m.metrics?.maxOutput ?? 32768),
       // 附加展示字段（magpie 忽略未知字段）
@@ -126,29 +169,84 @@ const chunk = (id, model, delta, finish = null, usage = null) => ({
   ...(usage ? { usage } : {}),
 })
 
-/** 解析 AG-UI SSE 帧（data: <json>\n\n）为事件对象生成器 */
-export async function* parseAguiSSE(bodyStream) {
+/**
+ * OpenAI usage 对象：prompt_tokens 用 usedInputTokens 真值；
+ * completion_tokens 填真实扣分 chargedPoints（替代写死 0），并带标准扩展字段计费明细。
+ * 上游不返回输出 token 数——不谎报，completion_tokens 明确用「积分消耗」语义。
+ */
+function usageOf(promptTokens, billing) {
+  const cp = billing?.status === "settled" && Number.isFinite(billing.points) ? billing.points : 0
+  return {
+    prompt_tokens: promptTokens,
+    completion_tokens: cp,
+    total_tokens: promptTokens + cp,
+    // 扩展：magpie 忽略未知字段，但日志与排障可见（trap #73/#74 同款做法）
+    charged_points: cp,
+    ...(billing ? { billing_status: billing.status } : {}),
+  }
+}
+
+/**
+ * 解析 AG-UI SSE 帧为事件对象生成器。
+ * - 分隔兼容 LF 与 CRLF（/\r?\n\r?\n/，bug B10）
+ * - 跳过注释/心跳行（: / event: / id: / retry:）与 event:meta 等无 data 帧
+ * - 提前 break（RUN_ERROR/FINISHED）时 cancel 底层流，不留半开连接（bug B7）
+ * - 可选 body 空闲看门狗：只认真实 data 事件续期，纯心跳不续期（bug B2 / 陷阱 #91）
+ */
+export async function* parseAguiSSE(bodyStream, { idleMs = 0 } = {}) {
   const reader = bodyStream.getReader()
   const decoder = new TextDecoder("utf-8", { fatal: false })
   let buf = ""
+
+  // 空闲看门狗：用一个 Promise 跟 read() 竞速；只有真实 data 事件到达才重建定时器。
+  // 心跳（无 data 帧）到达会 resolve read() 但不重建 timer → 计时继续 → 真挂死时触发。
+  let idleTimer = null
+  let idleReject = null
+  const armIdle = () => {
+    if (!idleMs) return
+    clearTimeout(idleTimer)
+    // eslint-disable-next-line no-new-wrappers
+    idleReject = new Promise((_, rej) => {
+      idleTimer = setTimeout(() => rej(Object.assign(new Error(`SSE body idle ${idleMs}ms`), { bodyIdle: true })), idleMs)
+    })
+    idleReject.catch(() => {}) // 防止 race 未消费时 unhandled rejection
+  }
+  armIdle()
+
+  const decodeFrame = (part) => {
+    const dataLines = part.split(/\r?\n/)
+      .filter((l) => l.startsWith("data:"))
+      .map((l) => l.slice(5).replace(/^ /, ""))
+    if (!dataLines.length) return null
+    try { return JSON.parse(dataLines.join("\n")) } catch { return undefined }
+  }
+
   try {
     while (true) {
-      const { done, value } = await reader.read()
+      const { done, value } = idleMs
+        ? await Promise.race([reader.read(), idleReject])
+        : await reader.read()
       if (done) break
       buf += decoder.decode(value, { stream: true })
-      let parts = buf.split(/\n\n/)
+      const parts = buf.split(/\r?\n\r?\n/)
       buf = parts.pop() ?? ""
+      let sawData = false
       for (const part of parts) {
-        const dataLines = part.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).replace(/^ /, ""))
-        if (!dataLines.length) continue
-        try { yield JSON.parse(dataLines.join("\n")) } catch { /* 忽略坏帧 */ }
+        const ev = decodeFrame(part)
+        if (ev === null) continue          // 注释/心跳/event:meta 无 data
+        sawData = true
+        if (ev !== undefined) yield ev      // 坏帧跳过
       }
+      if (sawData) armIdle()               // 只有真实 data 事件续期
     }
     if (buf.trim()) {
-      const dataLines = buf.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).replace(/^ /, ""))
-      if (dataLines.length) { try { yield JSON.parse(dataLines.join("\n")) } catch {} }
+      const ev = decodeFrame(buf)
+      if (ev) yield ev
     }
   } finally {
+    clearTimeout(idleTimer)
+    // RUN_ERROR/FINISHED 提前 break 时取消底层流，不留半开连接（bug B7）
+    try { await reader.cancel() } catch {}
     try { reader.releaseLock() } catch {}
   }
 }
@@ -157,7 +255,7 @@ export async function* parseAguiSSE(bodyStream) {
  * 把 AG-UI 上游 Response 翻译成 OpenAI SSE Response（流式）
  * 必须在 loader.fetch 里调用（magpie 期望 OpenAI 协议）
  */
-export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`, wantUsage = true }) {
+export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`, wantUsage = true, sessionID = "", idleMs = 0 }) {
   const enc = new TextEncoder()
   const stream = new ReadableStream({
     async start(controller) {
@@ -166,13 +264,23 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
       // 实测 2026-12-08：CUSTOM:context_usage_updated 带 usedInputTokens（真值），
       // 上游不提供输出侧 token 数。用它填 OpenAI usage.prompt_tokens，不再写死 0。
       let promptTokens = 0
+      // 积分倍率落地：真实扣分从 run_billing_summary 取（settle 优先，F29/F26）
+      let billing = null // { points, status, updatedAt }
+      const effIdle = idleMs > 0 ? idleMs : SSE_BODY_IDLE_MS
       try {
-        for await (const ev of parseAguiSSE(upstream.body)) {
+        for await (const ev of parseAguiSSE(upstream.body, { idleMs: effIdle })) {
           const t = ev?.type
           if (t === "CUSTOM" && ev.name === "context_usage_updated") {
             const v = ev.value ?? ev
             const n = Number(v.usedInputTokens ?? v.inputTokens ?? 0)
             if (Number.isFinite(n) && n > 0) promptTokens = n
+          } else if (t === "CUSTOM") {
+            const b = chargedPointsOf(ev)
+            if (b) {
+              // settle 优先于 pending；同状态取 updatedAt 更新的（F29 状态机）
+              if (!billing || b.status === "settled" ||
+                  (billing.status !== "settled" && b.updatedAt >= billing.updatedAt)) billing = b
+            }
           } else if (t === "TEXT_MESSAGE_CONTENT" && typeof ev.delta === "string") {
             sawContent = true
             controller.enqueue(enc.encode(sseFrame(chunk(id, model, { content: ev.delta }))))
@@ -186,7 +294,7 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
             finished = true
             break
           } else if (t === "RUN_FINISHED") {
-            const usage = wantUsage ? { prompt_tokens: promptTokens, completion_tokens: 0, total_tokens: promptTokens } : null
+            const usage = wantUsage ? usageOf(promptTokens, billing) : null
             controller.enqueue(enc.encode(sseFrame(chunk(id, model, {}, "stop", usage))))
             finished = true
             break
@@ -194,14 +302,20 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
           // CUSTOM / TOOL_CALL / ACTIVITY / STATE_* 等：magpie 侧无对应结构，忽略
         }
         if (!finished) {
-          controller.enqueue(enc.encode(sseFrame(chunk(id, model, {}, "stop",
-            wantUsage ? { prompt_tokens: promptTokens, completion_tokens: 0, total_tokens: promptTokens } : null))))
+          controller.enqueue(enc.encode(sseFrame(chunk(id, model, {}, "stop", wantUsage ? usageOf(promptTokens, billing) : null))))
         }
+        // 真实扣分记入全局账本，供 usage() 卡片展示「本会话已消耗」
+        if (billing && billing.status === "settled") recordBilling(sessionID, billing.points, model)
         controller.enqueue(enc.encode("data: [DONE]\n\n"))
       } catch (e) {
         controller.enqueue(enc.encode(sseFrame({
           ...chunk(id, model, {}, "stop"),
-          error: { message: `AG-UI 流解析失败：${e?.message ?? e}`, type: "stream_error" },
+          error: {
+            message: e?.bodyIdle
+              ? `上游 SSE 正文空闲超时（${effIdle}ms，可能网络挂起或只发心跳）：${e.message}`
+              : `AG-UI 流解析失败：${e?.message ?? e}`,
+            type: e?.bodyIdle ? "body_idle_timeout" : "stream_error",
+          },
         })))
         controller.enqueue(enc.encode("data: [DONE]\n\n"))
       } finally {
@@ -219,28 +333,43 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
   })
 }
 
-/** 非流式：聚合 AG-UI SSE → chat.completion JSON */
-export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid()}` }) {
+/** 非流式：聚合 AG-UI SSE → chat.completion JSON（usage 同样采真值，bug B6） */
+export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid()}`, sessionID = "", idleMs = 0 }) {
   let content = ""
   let reasoning = ""
   let error = null
-  for await (const ev of parseAguiSSE(upstream.body)) {
-    const t = ev?.type
-    if (t === "TEXT_MESSAGE_CONTENT" && typeof ev.delta === "string") content += ev.delta
-    else if (t === "REASONING_MESSAGE_CONTENT" && typeof ev.delta === "string") reasoning += ev.delta
-    else if (t === "RUN_ERROR") error = ev.message || ev.code || "上游运行错误"
+  let promptTokens = 0
+  let billing = null
+  const effIdle = idleMs > 0 ? idleMs : SSE_BODY_IDLE_MS
+  try {
+    for await (const ev of parseAguiSSE(upstream.body, { idleMs: effIdle })) {
+      const t = ev?.type
+      if (t === "CUSTOM" && ev.name === "context_usage_updated") {
+        const n = Number(ev.value?.usedInputTokens ?? ev.value?.inputTokens ?? 0)
+        if (Number.isFinite(n) && n > 0) promptTokens = n
+      } else if (t === "CUSTOM") {
+        const b = chargedPointsOf(ev)
+        if (b && (!billing || b.status === "settled" ||
+            (billing.status !== "settled" && b.updatedAt >= billing.updatedAt))) billing = b
+      } else if (t === "TEXT_MESSAGE_CONTENT" && typeof ev.delta === "string") content += ev.delta
+      else if (t === "REASONING_MESSAGE_CONTENT" && typeof ev.delta === "string") reasoning += ev.delta
+      else if (t === "RUN_ERROR") error = ev.message || ev.code || "上游运行错误"
+    }
+  } catch (e) {
+    error = e?.bodyIdle ? `上游 SSE 正文空闲超时：${e.message}` : `AG-UI 流解析失败：${e?.message ?? e}`
   }
   if (error) {
     return new Response(JSON.stringify({ error: { message: error, type: "upstream_error" } }), {
       status: 502, headers: { "content-type": "application/json" },
     })
   }
+  if (billing && billing.status === "settled") recordBilling(sessionID, billing.points, model)
   const message = { role: "assistant", content }
   if (reasoning) message.reasoning_content = reasoning
   return new Response(JSON.stringify({
     id, object: "chat.completion", created: Math.floor(Date.now() / 1000), model,
     choices: [{ index: 0, message, finish_reason: "stop" }],
-    usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    usage: usageOf(promptTokens, billing),
   }), { status: 200, headers: { "content-type": "application/json" } })
 }
 

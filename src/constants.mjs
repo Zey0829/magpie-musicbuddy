@@ -58,6 +58,16 @@ export const AUTHING_ORIGIN = "https://authing.tencentmusic.com"
 export const SESSION_TTL_MS = 30 * 24 * 60 * 60_000
 export const DEFAULT_MAX_TOKENS = 32768
 
+// 登录失效业务码：集中单一来源，避免 index.mjs / credential.mjs / agui.mjs 三处硬编码漂移
+export const EXPIRED_CODES = ["090001", "100007", "040003"]
+export const isExpiredCode = (code) => EXPIRED_CODES.includes(String(code ?? ""))
+
+// AG-UI SSE body 空闲看门狗：只认真实 data 事件续期，心跳/注释不续期（陷阱 #91 同款防护）
+export const SSE_BODY_IDLE_MS = 45_000
+// threadId 会话缓存 TTL（缺省 30min）+ LRU 上限，防 threadCache 无限泄漏（bug B1）
+export const THREAD_CACHE_TTL_MS = 30 * 60_000
+export const THREAD_CACHE_MAX = 500
+
 // 默认模型：平台 isDefault=true 的 text 模型（2026-12-08 实测目录确认）
 // 旧值 musicbuddy-auto 不在平台目录里，已废弃
 export const DEFAULT_MODEL = "ds-v4.1-flash-official"

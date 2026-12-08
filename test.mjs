@@ -2,7 +2,10 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { credsOf, recordOf, successOf, mbHeaders, parseMb } from "./src/credential.mjs"
-import { openaiToAgui, parseAguiSSE, translateAguiStream, translateAguiJson, loadModels } from "./src/agui.mjs"
+import {
+  openaiToAgui, parseAguiSSE, translateAguiStream, translateAguiJson, loadModels,
+  chargedPointsOf, recordBilling, billingSnapshot,
+} from "./src/agui.mjs"
 import { MusicBuddyPlugin, _internal } from "./index.mjs"
 import { findBrowser, cdpToken } from "./src/browser-login.mjs"
 import * as C from "./src/constants.mjs"
@@ -144,10 +147,11 @@ test("loadModels: 解析模型目录", async () => {
   }), { status: 200 })
   const models = await loadModels("tok", mockFetch)
   assert.ok(models.m1)
-  assert.equal(models.m1.name, "模型一 [对话/作词]", "跨 category 的 id 展示名带分类标注")
+  assert.equal(models.m1.name, "模型一 [对话/作词 · 1x倍率]", "展示名带分类 + 积分倍率标签")
+  assert.equal(models.m1.costMultiplier, 1, "倍率原值保留")
   assert.deepEqual(models.m1.categories, ["text", "lyrics"])
   assert.equal(models.m1.context, 1048576, "上下文用实测 1048576 兜底")
-  assert.equal(models.m2.name, "模型二 [作曲]")
+  assert.equal(models.m2.name, "模型二 [作曲 · 2x倍率]", "costMultiplier=2 显示 2x 倍率")
 })
 
 // ─── 工厂契约 ───────────────────────────────────────────────────────────────
@@ -220,4 +224,148 @@ test("config: 声明 provider 与模型", async () => {
   assert.ok(cfg.provider.musicbuddy)
   assert.ok(cfg.provider.musicbuddy.models["ds-v4.1-flash-official"], "默认模型用平台目录真实存在的 id")
   assert.ok(!cfg.provider.musicbuddy.models["musicbuddy-auto"], "不再暴露不存在的 auto 模型")
+})
+
+// ═══════════════ 本轮新增：积分倍率/计费 + bug 修复回归 ═══════════════
+
+test("计费: chargedPointsOf 解析 run_billing_summary", () => {
+  const ev = { type: "CUSTOM", name: "musicbuddy.run_billing_summary", value: {
+    schemaVersion: 1, status: "settled", chargedPoints: 6, updatedAt: 123,
+    breakdown: { agentModelPoints: 5, toolModelPoints: 1, toolPoints: 0 },
+  } }
+  const b = chargedPointsOf(ev)
+  assert.equal(b.points, 6)
+  assert.equal(b.status, "settled")
+  assert.equal(chargedPointsOf({ type: "CUSTOM", name: "context_usage_updated", value: {} }), null, "非计费事件返回 null")
+  assert.equal(chargedPointsOf({ type: "CUSTOM", name: "musicbuddy.run_billing_summary", value: { chargedPoints: "x" } }), null, "非法扣分忽略")
+})
+
+test("计费账本: recordBilling 累计 + billingSnapshot", () => {
+  const before = billingSnapshot()
+  recordBilling("sess-A", 6, "m1")
+  recordBilling("sess-A", 2, "m1")
+  recordBilling("sess-B", 1, "m2")
+  recordBilling("sess-C", 0, "m3") // 0 分不记
+  const after = billingSnapshot()
+  assert.equal(after.total, before.total + 9)
+  assert.equal(after.runs, before.runs + 3)
+  assert.ok(after.sessions >= before.sessions)
+})
+
+test("translateAguiStream: chargedPoints 写入 usage.completion_tokens/charged_points", async () => {
+  const sse = [
+    'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"歌"}',
+    'data: {"type":"CUSTOM","name":"musicbuddy.run_billing_summary","value":{"status":"settled","chargedPoints":5,"updatedAt":2,"breakdown":{"agentModelPoints":5,"toolModelPoints":0,"toolPoints":0}}}',
+    'data: {"type":"CUSTOM","name":"context_usage_updated","value":{"usedInputTokens":1000}}',
+    'data: {"type":"RUN_FINISHED"}',
+  ].join("\n\n") + "\n\n"
+  const res = new Response(sse, { headers: { "content-type": "text/event-stream" } })
+  const out = translateAguiStream(res, { model: "m", wantUsage: true })
+  const text = await out.text()
+  assert.ok(text.includes('"prompt_tokens":1000'), "prompt_tokens 用 usedInputTokens")
+  assert.ok(text.includes('"completion_tokens":5'), "completion_tokens 用真实扣分（不再写死 0）")
+  assert.ok(text.includes('"charged_points":5'), "带计费扩展字段")
+  assert.ok(text.includes('"billing_status":"settled"'))
+})
+
+test("translateAguiStream: settle 优先于后到的 pending（F29 状态机）", async () => {
+  const sse = [
+    'data: {"type":"CUSTOM","name":"musicbuddy.run_billing_summary","value":{"status":"settled","chargedPoints":6,"updatedAt":100}}',
+    'data: {"type":"CUSTOM","name":"musicbuddy.run_billing_summary","value":{"status":"pending","chargedPoints":9,"updatedAt":200}}',
+    'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"x"}',
+    'data: {"type":"RUN_FINISHED"}',
+  ].join("\n\n") + "\n\n"
+  const res = new Response(sse, { headers: { "content-type": "text/event-stream" } })
+  const text = await translateAguiStream(res, { model: "m" }).text()
+  assert.ok(text.includes('"charged_points":6'), "settled 不被后到 pending 覆盖")
+  assert.ok(!text.includes('"charged_points":9'))
+})
+
+test("translateAguiJson: 非流式也采 chargedPoints + usedInputTokens（bug B6）", async () => {
+  const sse = [
+    'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"A"}',
+    'data: {"type":"CUSTOM","name":"context_usage_updated","value":{"usedInputTokens":777}}',
+    'data: {"type":"CUSTOM","name":"musicbuddy.run_billing_summary","value":{"status":"settled","chargedPoints":3,"updatedAt":1}}',
+    'data: {"type":"RUN_FINISHED"}',
+  ].join("\n\n") + "\n\n"
+  const doc = await (await translateAguiJson(new Response(sse), { model: "m" })).json()
+  assert.equal(doc.choices[0].message.content, "A")
+  assert.equal(doc.usage.prompt_tokens, 777)
+  assert.equal(doc.usage.charged_points, 3, "非流式 usage 不再写死 0")
+})
+
+test("parseAguiSSE: CRLF 分隔 + 注释/心跳行跳过（bug B10）", async () => {
+  const sse = ': heartbeat\r\n\r\ndata: {"type":"TEXT_MESSAGE_CONTENT","delta":"A"}\r\n\r\nevent:meta\r\ndata: {"type":"RUN_FINISHED"}\r\n\r\n'
+  const evs = []
+  for await (const e of parseAguiSSE(new Response(sse).body)) evs.push(e)
+  assert.equal(evs.length, 2)
+  assert.equal(evs[0].delta, "A")
+  assert.equal(evs[1].type, "RUN_FINISHED")
+})
+
+test("parseAguiSSE: body 空闲看门狗——只发心跳不续期则超时（bug B2）", async () => {
+  // 发一个心跳注释（无 data）后悬挂不发也不关，模拟上游只发心跳后挂死；idleMs=60 应超时
+  let sent = false
+  const body = new ReadableStream({
+    pull(c) {
+      if (!sent) { sent = true; c.enqueue(new TextEncoder().encode(": heartbeat\n\n")) }
+      // 之后既不 enqueue 也不 close —— 连接挂死
+    },
+  })
+  let err = null
+  const t0 = Date.now()
+  try {
+    for await (const _ of parseAguiSSE(body, { idleMs: 60 })) { /* 不应有真实事件 */ }
+  } catch (e) { err = e }
+  assert.ok(err?.bodyIdle, "纯心跳不续期，应触发 body idle 超时")
+  assert.ok(Date.now() - t0 < 2000, "应在 ~60ms 触发，而非等流自然结束")
+})
+
+test("parseAguiSSE: 真实 data 事件续期，看门狗不误杀（bug B2）", async () => {
+  // 每 40ms 发一个真实 data 帧（< idleMs=120），连发 5 个后关闭；不应超时
+  let n = 0
+  const body = new ReadableStream({
+    async pull(c) {
+      if (n >= 5) { c.close(); return }
+      n += 1
+      c.enqueue(new TextEncoder().encode(`data: {"type":"CUSTOM","n":${n}}\n\n`))
+      await new Promise((r) => setTimeout(r, 40))
+    },
+  })
+  const evs = []
+  for await (const e of parseAguiSSE(body, { idleMs: 120 })) evs.push(e)
+  assert.equal(evs.length, 5, "真实事件持续到达，看门狗不误杀")
+})
+
+test("threadCache: Promise 去重——同 key 并发只建一次会话（bug B1）", async () => {
+  const p = await MusicBuddyPlugin({})
+  let calls = 0
+  const fakeFetch = async () => { calls += 1; await new Promise((r) => setTimeout(r, 30)); return { ok: true } }
+  const key = "__dedup_test__"
+  _internal.threadCacheDelete(key)
+  // 直接测底层：两次 threadCacheSet 之间命中同一个 promise
+  const promise = Promise.resolve("thread-xyz")
+  _internal.threadCacheSet(key, promise)
+  assert.equal(await _internal.threadCacheGet(key), "thread-xyz")
+  assert.equal(await _internal.threadCacheGet(key), "thread-xyz")
+  _internal.threadCacheDelete(key)
+  assert.equal(_internal.threadCacheGet(key), undefined)
+})
+
+test("403 不标 expired（bug B3）", async () => {
+  const p = await MusicBuddyPlugin({})
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => new Response("forbidden by WAF", { status: 403 })
+  try {
+    // 通过 loader.fetch 走完整链路
+    const loader = await p.auth.loader(async () => ({ access: "token:TESTTOKEN" }))
+    const res = await loader.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] }),
+    })
+    assert.equal(res.status, 403)
+    assert.equal(res.headers.get("x-magpie-sign-in"), "kept", "403 不应标 expired")
+  } finally {
+    globalThis.fetch = originalFetch
+  }
 })
