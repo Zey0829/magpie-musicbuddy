@@ -28,7 +28,7 @@ export const P_SESSIONS = "/api/agui/sessions"
 export const P_POINTS_CURRENT = "/api/points/current"
 export const P_POINTS_RULES = "/api/points/rules"
 export const P_POINTS_CONSUMPTIONS = "/api/points/consumptions"
-export const P_USER_INFO = "/openapi/musicbuddy/user/info"
+export const P_USER_INFO = "/user/info"
 export const P_REFERRAL_OVERVIEW = "/api/referral/overview"
 
 // 登录端点

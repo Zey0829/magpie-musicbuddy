@@ -5,6 +5,19 @@ import { credsOf, recordOf, successOf, mbHeaders, parseMb } from "./src/credenti
 import { openaiToAgui, parseAguiSSE, translateAguiStream, translateAguiJson, loadModels } from "./src/agui.mjs"
 import { MusicBuddyPlugin, _internal } from "./index.mjs"
 import { findBrowser, cdpToken } from "./src/browser-login.mjs"
+import * as C from "./src/constants.mjs"
+
+// ─── 端点常量：凡是与 API_BASE(=.../openapi/musicbuddy) 拼接的 P_* 必须是相对路径，
+//      否则会重复前缀返回 090013（曾导致 verifyToken 全部失败）。ORIGIN+P_* 的例外。
+test("端点常量: API_BASE 拼接的 P_* 不带完整前缀", () => {
+  const apiBasePaths = ["P_MODELS","P_SESSION_CREATE","P_CHAT","P_RUN_STREAM","P_TOOL_CALL",
+    "P_SESSIONS","P_POINTS_CURRENT","P_POINTS_RULES","P_POINTS_CONSUMPTIONS",
+    "P_USER_INFO","P_REFERRAL_OVERVIEW"]
+  for (const name of apiBasePaths) {
+    assert.ok(!C[name].startsWith("/openapi/musicbuddy"), `${name}=${C[name]} 会与 API_BASE 重复拼接`)
+  }
+  assert.equal(C.P_USER_INFO, "/user/info")
+})
 
 // ─── 凭据 ───────────────────────────────────────────────────────────────────
 test("credsOf: token: 前缀", () => {
