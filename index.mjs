@@ -49,6 +49,11 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
       return v === undefined || v === null ? fallback : v
     } catch { return fallback }
   }
+  // 宿主 option() 对未配置数字选项会返回 ""；AbortSignal.timeout("") 会立即超时 → 504。
+  const numOption = (key, fallback) => {
+    const n = Number(option(key, fallback))
+    return Number.isFinite(n) && n > 0 ? n : fallback
+  }
 
   const persist = async (record) => {
     try { await client?.auth?.set?.({ path: { id: PROVIDER }, body: record }) } catch (e) {
@@ -100,7 +105,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
         method: "POST",
         headers: mbHeaders(creds.token),
         body: JSON.stringify(aguiBody),
-        signal: AbortSignal.timeout(option("timeoutMs", 180_000)),
+        signal: AbortSignal.timeout(numOption("timeoutMs", 180_000)),
         redirect: "error",
       })
     } catch (e) {
@@ -203,7 +208,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
                   const { result } = await browserTokenLogin({
                     url: LOGIN_URL,
                     signal,
-                    timeoutMs: Number(option("loginTimeoutMs", 5 * 60_000)) || 5 * 60_000,
+                    timeoutMs: numOption("loginTimeoutMs", 5 * 60_000),
                     onCapture: async ({ token, href }) => {
                       const v = await verifyToken(token)
                       if (!v.ok) return { done: false, error: `令牌不可用：${v.reason}` }
