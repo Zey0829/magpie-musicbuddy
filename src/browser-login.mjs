@@ -150,12 +150,19 @@ export async function cdpToken(pageWsUrl) {
         const t = localStorage.getItem('musicBuddyHeaderToken')
           || localStorage.getItem('tme-header-token')
           || '';
-        return { token: String(t || ''), href: location.href };
-      } catch (e) { return { token: '', href: location.href, error: String(e) } }
+        // issue #3：前端把 {token, accountId} 存在这个 key，AG-UI/points 端点要 X-Account-Id
+        let accountId = '';
+        try {
+          const raw = localStorage.getItem('musicBuddyHeaderToken:account') || '';
+          const a = JSON.parse(raw);
+          accountId = String(a.accountId ?? a.id ?? a.uid ?? '').replace(/\\D/g, '');
+        } catch (e) {}
+        return { token: String(t || ''), accountId, href: location.href };
+      } catch (e) { return { token: '', accountId: '', href: location.href, error: String(e) } }
     })()`
     const r = await cdpSend(ws, 1, "Runtime.evaluate", { expression: expr, returnByValue: true })
     const v = r?.result?.value ?? {}
-    return { token: String(v.token ?? "").trim(), href: String(v.href ?? "") }
+    return { token: String(v.token ?? "").trim(), accountId: String(v.accountId ?? "").replace(/\D/g, ""), href: String(v.href ?? "") }
   } finally {
     try { ws.close() } catch {}
   }

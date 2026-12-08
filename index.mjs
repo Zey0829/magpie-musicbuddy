@@ -32,6 +32,12 @@ const CODES = {
   upstreamUnavailable: "upstream_unavailable",
 }
 
+// 认证头：带上 X-Account-Id（issue #3）。缺失时部分账号 AG-UI/points 端点 401。
+const authH = (creds, extra = {}) => mbHeaders(creds.token, {
+  ...(creds.accountId ? { "X-Account-Id": String(creds.accountId) } : {}),
+  ...extra,
+})
+
 function errorResponse(message, status = 500, code = CODES.upstreamError, { signIn = "kept" } = {}) {
   return new Response(JSON.stringify({ error: { message: String(message ?? ""), type: "error", code } }), {
     status,
@@ -89,13 +95,13 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
   }
 
   // ── 会话 threadId 复用（Promise 去重 + TTL + LRU，bug B1）─────────────────
-  async function threadFor(token, sessionID, fetchImpl) {
+  async function threadFor(token, accountId, sessionID, fetchImpl) {
     const key = `${token.slice(0, 12)}:${sessionID || "default"}`
     const hit = threadCacheGet(key)
     if (hit) return hit
     const state = { agent_id: "musicbuddy", client_protocol_version: CLIENT_VERSION }
     // 存 Promise：同 sessionID 并发只建一次会话，避免 threadId 被后者覆盖导致上下文串错
-    const p = createSession(token, state, fetchImpl)
+    const p = createSession(token, state, accountId, fetchImpl)
     threadCacheSet(key, p)
     try {
       return await p
@@ -125,7 +131,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
     // 创建/复用 AG-UI 会话
     let threadId
     try {
-      threadId = await threadFor(creds.token, sessionID, fetch)
+      threadId = await threadFor(creds.token, creds.accountId, sessionID, fetch)
     } catch (e) {
       if (e?.signIn === "expired") return errorResponse(e.message, 401, CODES.signInRequired, { signIn: "expired" })
       // 会话创建失败：让本轮不带 threadId 重试一次（上游可能自动建）
@@ -137,7 +143,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
     try {
       upstream = await fetch(`${API_BASE}${P_CHAT}`, {
         method: "POST",
-        headers: mbHeaders(creds.token),
+        headers: authH(creds),
         body: JSON.stringify(aguiBody),
         signal: AbortSignal.timeout(numOption("timeoutMs", 180_000)),
         redirect: "error",
@@ -150,7 +156,12 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
     }
 
     if (upstream.status === 401) {
-      try { await upstream.body?.cancel?.() } catch {}
+      // issue #3：401 有两种——真过期 vs 缺 X-Account-Id。后者判 expired 会让用户反复登录死循环。
+      let detail = ""
+      try { detail = await upstream.text() } catch {}
+      if (/x-account-id|账号\s*id|account.?id/i.test(detail)) {
+        return errorResponse(`缺少 X-Account-Id（账号 ID）：${detail.slice(0, 200)}`, 400, CODES.invalidRequest, { signIn: "kept" })
+      }
       return errorResponse("上游判定登录失效（401）", 401, CODES.signInRequired, { signIn: "expired" })
     }
     if (upstream.status === 403) {
@@ -215,7 +226,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
         const creds = credsOf(auth)
         if (!creds.token) return snapshotModels()
         try {
-          const models = await loadModels(creds.token)
+          const models = await loadModels(creds.token, creds.accountId)
           return Object.keys(models).length ? models : snapshotModels()
         } catch (e) {
           if (e?.signIn === "expired") throw Object.assign(new Error(e.message), { signIn: "expired" })
@@ -254,8 +265,8 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
                     url: LOGIN_URL,
                     signal,
                     timeoutMs: numOption("loginTimeoutMs", 5 * 60_000),
-                    onCapture: async ({ token, href }) => {
-                      const v = await verifyToken(token)
+                    onCapture: async ({ token, accountId, href }) => {
+                      const v = await verifyToken(token, accountId)
                       if (!v.ok) return { done: false, error: `令牌不可用：${v.reason}` }
                       const creds = { ...v.creds, source: "browser" }
                       const record = successOf(creds)
@@ -276,17 +287,21 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
         {
           type: "oauth",
           label: "粘贴访问令牌（tme-header-token）",
-          prompts: [{ type: "text", key: "token", message: "访问令牌", placeholder: "登录后 F12 → Application → Local Storage → musicBuddyHeaderToken 的值" }],
+          prompts: [
+            { type: "text", key: "token", message: "访问令牌", placeholder: "登录后 F12 → Application → Local Storage → musicBuddyHeaderToken 的值" },
+            { type: "text", key: "accountId", message: "账号 ID（X-Account-Id，可选）", placeholder: "同处 musicBuddyHeaderToken:account 的 accountId；留空则从令牌解析，部分账号必填" },
+          ],
           async authorize(inputs) {
             return {
               url: "",
-              instructions: "登录 musicbuddy.cn 后，从开发者工具 localStorage 的 musicBuddyHeaderToken 复制值粘贴。",
+              instructions: "登录 musicbuddy.cn 后，从开发者工具 localStorage 复制 musicBuddyHeaderToken；若报 401 缺 X-Account-Id，再填 musicBuddyHeaderToken:account 里的 accountId。",
               method: "code",
               placeholder: "粘贴 token",
               async callback(code) {
                 const token = String(code ?? inputs?.token ?? "").replace(/^Bearer\s+/i, "").trim()
                 if (!token) return { type: "failed", error: "没有拿到令牌" }
-                const v = await verifyToken(token)
+                const accountId = String(inputs?.accountId ?? "").replace(/\D/g, "")
+                const v = await verifyToken(token, accountId)
                 if (!v.ok) return { type: "failed", error: `令牌不可用：${v.reason}` }
                 const creds = v.creds
                 const record = successOf(creds)
@@ -329,9 +344,10 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
             timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
           }).format(new Date()) // YYYY-MM-DD
           const res = await fetch(`${API_BASE}${P_POINTS_CONSUMPTIONS}?pageNo=1&pageSize=100`, {
-            headers: mbHeaders(creds.token), signal: AbortSignal.timeout(numOption("timeoutMs", 15000)),
+            headers: authH(creds), signal: AbortSignal.timeout(numOption("timeoutMs", 15000)),
           })
-          const { doc, ok, expired } = await parseMb(res)
+          const { doc, ok, expired, missingAccountId } = await parseMb(res)
+          if (missingAccountId) return { outcome: "failed", message: "缺少 X-Account-Id（账号 ID），请重新登录以补全" }
           if (expired) return { outcome: "inactive", message: "登录已失效，请重新登录" }
           if (!ok) return { outcome: "failed", message: "读取积分流水失败" }
           const items = doc?.data?.items ?? []
@@ -388,9 +404,10 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
         if (!creds.token) return { error: "未登录", windows: [], signIn: "expired" }
         try {
           const res = await fetch(`${API_BASE}${P_POINTS_CURRENT}`, {
-            headers: mbHeaders(creds.token), signal: AbortSignal.timeout(10_000),
+            headers: authH(creds), signal: AbortSignal.timeout(10_000),
           })
-          const { doc, ok, expired, code } = await parseMb(res)
+          const { doc, ok, expired, code, missingAccountId } = await parseMb(res)
+          if (missingAccountId) return { error: "缺少 X-Account-Id（账号 ID），请重新登录以补全", windows: [], signIn: "kept" }
           if (expired) return { error: `登录失效（code ${code}）`, windows: [], signIn: "expired" }
           if (!ok) return { error: `额度读取失败（code ${code}）`, windows: [], signIn: "kept" }
           // 实测响应：data.{availablePoints, frozenPoints, totalPoints}（PR #1 数据点，已采纳）

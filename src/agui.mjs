@@ -46,12 +46,20 @@ const msgId = () => `message_${uuid()}`
 
 // ─── 模型目录 ────────────────────────────────────────────────────────────────
 /** GET /api/agui/models → magpie models 对象 */
-export async function loadModels(token, fetchImpl = fetch) {
+export async function loadModels(token, accountId = "", fetchImpl = fetch) {
+  // 兼容旧调用 loadModels(token, fetchImpl)
+  if (typeof accountId === "function") { fetchImpl = accountId; accountId = "" }
   const res = await fetchImpl(`${API_BASE}${P_MODELS}`, {
-    headers: mbHeaders(token),
+    headers: mbHeaders(token, accountId ? { "X-Account-Id": String(accountId) } : {}),
     signal: AbortSignal.timeout(15_000),
   })
-  const { doc, ok, expired, code } = await parseMb(res)
+  const { doc, ok, expired, code, missingAccountId } = await parseMb(res)
+  if (missingAccountId) {
+    const e = new Error("缺少 X-Account-Id（账号 ID）：请在登录时补上 musicBuddyHeaderToken:account 的 accountId")
+    e.signIn = "kept"
+    e.code = "missing_account_id"
+    throw e
+  }
   if (expired) {
     const e = new Error(`登录失效（code ${code}）`)
     e.signIn = "expired"
@@ -107,15 +115,23 @@ export async function loadModels(token, fetchImpl = fetch) {
 
 // ─── 会话管理 ────────────────────────────────────────────────────────────────
 /** POST /api/agui/sessions/create → session.id（threadId） */
-export async function createSession(token, stateObj, fetchImpl = fetch) {
+export async function createSession(token, stateObj, accountId = "", fetchImpl = fetch) {
+  // 兼容旧调用 createSession(token, stateObj, fetchImpl)
+  if (typeof accountId === "function") { fetchImpl = accountId; accountId = "" }
   // 实测 2026-12-08：body 要裸 state 对象，不是 {state: "..."}（后者 400「state 必须是对象」）
   const res = await fetchImpl(`${API_BASE}${P_SESSION_CREATE}`, {
     method: "POST",
-    headers: mbHeaders(token),
+    headers: mbHeaders(token, accountId ? { "X-Account-Id": String(accountId) } : {}),
     body: JSON.stringify(stateObj ?? {}),
     signal: AbortSignal.timeout(20_000),
   })
-  const { doc, ok, expired, code } = await parseMb(res)
+  const { doc, ok, expired, code, missingAccountId } = await parseMb(res)
+  if (missingAccountId) {
+    const e = new Error("缺少 X-Account-Id（账号 ID）")
+    e.signIn = "kept"
+    e.code = "missing_account_id"
+    throw e
+  }
   if (expired) {
     const e = new Error(`登录失效（code ${code}）`)
     e.signIn = "expired"

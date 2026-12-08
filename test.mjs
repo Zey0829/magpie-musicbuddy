@@ -1,7 +1,7 @@
 // 单元/契约测试：node --test test.mjs
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { credsOf, recordOf, successOf, mbHeaders, parseMb } from "./src/credential.mjs"
+import { credsOf, recordOf, successOf, mbHeaders, parseMb, verifyToken } from "./src/credential.mjs"
 import {
   openaiToAgui, parseAguiSSE, translateAguiStream, translateAguiJson, loadModels,
   chargedPointsOf, recordBilling, billingSnapshot,
@@ -74,6 +74,61 @@ test("parseMb: 090001 = expired", async () => {
   const { expired, code } = await parseMb(res)
   assert.equal(expired, true)
   assert.equal(code, "090001")
+})
+
+// ─── issue #3：401 分类 + X-Account-Id ──────────────────────────────────────
+test("parseMb: 401 点名 X-Account-Id → missingAccountId，非 expired（不误判死循环）", async () => {
+  const res = new Response(JSON.stringify({ code: "UNAUTHORIZED", message: "请求头 X-Account-Id 必须为正整数" }), { status: 401 })
+  const r = await parseMb(res)
+  assert.equal(r.missingAccountId, true)
+  assert.equal(r.expired, false, "缺账号 ID 不能判 expired，否则用户反复登录")
+})
+test("parseMb: 普通 401 = expired（真过期仍正常识别）", async () => {
+  const res = new Response(JSON.stringify({ code: "090001", message: "登录已过期" }), { status: 401 })
+  const r = await parseMb(res)
+  assert.equal(r.expired, true)
+  assert.equal(r.missingAccountId, false)
+})
+test("parseMb: 纯文本 401 也能识别账号 ID 投诉", async () => {
+  const res = new Response("HTTP 401 X-Account-Id required", { status: 401 })
+  const r = await parseMb(res)
+  assert.equal(r.missingAccountId, true)
+  assert.equal(r.expired, false)
+})
+test("credsOf: 从 metadata.accountId 读取正整数账号 ID", () => {
+  const c = credsOf({ access: "token:t", metadata: { uid: "5491001", accountId: "5491001" } })
+  assert.equal(c.accountId, "5491001")
+})
+test("credsOf: accountId 非数字时回退 uid 数字", () => {
+  const c = credsOf({ access: "token:t", metadata: { uid: "5491001", accountId: "歌手名" } })
+  assert.equal(c.accountId, "5491001")
+})
+test("mbHeaders: extra 可注入 X-Account-Id（authH 机制）", () => {
+  const h = mbHeaders("tok", { "X-Account-Id": "5491001" })
+  assert.equal(h["X-Account-Id"], "5491001")
+})
+test("verifyToken: 打 user/info 拿真实 accountId 并填入 creds（后续请求自动带 X-Account-Id）", async () => {
+  let seen = {}
+  const mockFetch = async (url, init) => {
+    seen = { url, headers: init.headers }
+    return new Response(JSON.stringify({ code: 0, data: { accountId: 5491001 } }), { status: 200 })
+  }
+  const v = await verifyToken("tok", "", mockFetch)
+  assert.equal(v.ok, true)
+  assert.ok(seen.url.includes("/user/info"), `verifyToken 打了 ${seen.url}`)
+  assert.equal(v.creds.uid, "5491001")
+  assert.equal(v.creds.accountId, "5491001")
+})
+test("verifyToken: 浏览器登录抓到的 accountId 优先于 user/info", async () => {
+  const mockFetch = async () => new Response(JSON.stringify({ code: 0, data: { accountId: 999 } }), { status: 200 })
+  const v = await verifyToken("tok", "5491001", mockFetch)
+  assert.equal(v.creds.accountId, "5491001")
+})
+test("verifyToken: 缺账号 ID 的 401 归类为账号 ID 缺失，非过期", async () => {
+  const mockFetch = async () => new Response(JSON.stringify({ code: "UNAUTHORIZED", message: "请求头 X-Account-Id 必须为正整数" }), { status: 401 })
+  const v = await verifyToken("tok", "5491001", mockFetch)
+  assert.equal(v.ok, false)
+  assert.match(v.reason, /账号 ID|X-Account-Id/)
 })
 
 // ─── 协议转换 ───────────────────────────────────────────────────────────────

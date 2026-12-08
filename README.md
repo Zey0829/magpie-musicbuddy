@@ -88,7 +88,7 @@ magpie provider list
 & "D:\DSH NEXT\Harness\dsh-home\dsh-runtimes\dsh-next-primary-runtime\dependencies\node\bin\node.exe" --test test.mjs
 ```
 
-27 项单测覆盖：凭据解析、AG-UI 请求转换、SSE 解析（CRLF/心跳）、流/非流翻译、**计费事件解析与 settle 优先**、**body 空闲看门狗**、**threadCache 去重**、**403 不标 expired**、模型目录**倍率标签**、工厂契约、checkin 四场景。
+36 项单测覆盖：凭据解析、AG-UI 请求转换、SSE 解析（CRLF/心跳）、流/非流翻译、**计费事件解析与 settle 优先**、**body 空闲看门狗**、**threadCache 去重**、**403 不标 expired**、**401 区分真过期 vs 缺 X-Account-Id**、**accountId 透传**、模型目录**倍率标签**、工厂契约、checkin 四场景。
 
 ## 网关实测（0.1.1）
 
@@ -96,6 +96,13 @@ magpie provider list
 # 经本机网关 3425 打 musicbuddy/ds-v4.1-flash-official
 usage: {"prompt_tokens":26105,"completion_tokens":2,"total_tokens":26107,"charged_points":2,"billing_status":"settled"}
 ```
+
+## 0.1.3：401 分类加固 + X-Account-Id 透传（issue #3）
+
+- **实测前提校正**：真实 token 对 `/user/info`、`/api/points/current`、`/api/agui/models` 带不带 `X-Account-Id`（正确/伪造/缺省）均返回 200 —— 本账号不强制该头（与已知结论一致）。但 issue #3 报告的「缺头 401」在部分账号/时段成立，故做无副作用加固。
+- **401 不再一律判过期**：`parseMb` 解析 body，点名 `X-Account-Id` 的 401 归为 `missingAccountId`（400/invalid_request），不再误标 `expired`——避免「缺账号 ID 却被判登录失效→反复登录死循环」。
+- **账号 ID 全链路透传**：浏览器登录从 `localStorage['musicBuddyHeaderToken:account'].accountId` 抓取；粘贴登录可从 `user/info` 兜底获取或手动填写；所有 AG-UI/points 请求自动带 `X-Account-Id`。
+- 验证：36 单测全绿（含 9 项 401 分类/透传回归），6 文件语法检查通过，真实 token E2E models/usage/chat 全 200。
 
 ## 未解项
 
