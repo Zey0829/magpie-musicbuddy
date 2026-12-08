@@ -25,7 +25,7 @@ MusicBuddy（腾讯音乐 AI 音乐创作平台，`https://www.musicbuddy.cn`）
 
 服务端按输入 token × 模型倍率计费，插件把三处都做进去了：
 
-1. **模型倍率标签**：`/api/agui/models` 的 `costMultiplier` → 模型名里的 `Nx倍率` 标签（如 `DeepSeek V4.1 Flash [对话/作词 · 0.1x倍率]`、`Kimi-K3.1 Pro [1.86x倍率]`）。`costMultiplier` 前端只做展示，不参与客户端计费（源码 GDe() 实证）。
+1. **模型倍率徽章**：`/api/agui/models` 的 `costMultiplier` → magpie 标准 `rate` 字段（`x0.10` 两位小数），GUI 渲染成浅灰徽章 `0.10×`；`limit.context` 渲染 `1M`，与 magpie 其他插件（freepi）徽章样式一致。名字里不再手写倍率文本，避免重复。`costMultiplier` 前端只做展示，不参与客户端计费（源码 GDe() 实证）。
 2. **真实扣分进 usage**：AG-UI CUSTOM 事件 `musicbuddy.run_billing_summary`（value: `{status,chargedPoints,frozenPoints,breakdown:{agentModelPoints,toolModelPoints,toolPoints},updatedAt}`）→ OpenAI `usage.charged_points` / `completion_tokens`（不再写死 0）。计费等式 `chargedPoints === agentModelPoints+toolModelPoints+toolPoints`，**settle 帧优先于 pending**，持续监听整条 SSE（不绑 RUN_FINISHED）。
 3. **计费账本进卡片**：`usage()` 增加「本次运行消耗」窗口（已结算 N 积分 · M 次调用），数据来自 `run_billing_summary` 真实结算，跨全局共享（兼容 magpie 双队列）。
 

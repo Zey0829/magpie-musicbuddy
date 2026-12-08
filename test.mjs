@@ -147,11 +147,13 @@ test("loadModels: 解析模型目录", async () => {
   }), { status: 200 })
   const models = await loadModels("tok", mockFetch)
   assert.ok(models.m1)
-  assert.equal(models.m1.name, "模型一 [对话/作词 · 1x倍率]", "展示名带分类 + 积分倍率标签")
-  assert.equal(models.m1.costMultiplier, 1, "倍率原值保留")
+  assert.equal(models.m1.name, "模型一 [对话/作词]", "展示名只留分类；倍率交给 rate 徽章")
+  assert.equal(models.m1.rate, "x1.00", "倍率走 magpie 标准 rate 字段（两位小数，GUI 渲染 1.00×）")
+  assert.equal(models.m1.costMultiplier, 1, "倍率原值保留供程序读取")
+  assert.deepEqual(models.m1.limit, { context: 1048576, output: 32768 }, "limit 徽章：context→1M")
   assert.deepEqual(models.m1.categories, ["text", "lyrics"])
-  assert.equal(models.m1.context, 1048576, "上下文用实测 1048576 兜底")
-  assert.equal(models.m2.name, "模型二 [作曲 · 2x倍率]", "costMultiplier=2 显示 2x 倍率")
+  assert.equal(models.m2.name, "模型二 [作曲]")
+  assert.equal(models.m2.rate, "x2.00", "costMultiplier=2 → rate x2.00")
 })
 
 // ─── 工厂契约 ───────────────────────────────────────────────────────────────

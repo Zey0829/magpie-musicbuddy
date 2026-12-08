@@ -66,11 +66,11 @@ export async function loadModels(token, fetchImpl = fetch) {
     ;(catsById[m.id] ??= new Set()).add(m.category || "")
   }
   const CAT_LABEL = { music: "作曲", text: "对话", lyrics: "作词" }
-  // 倍率标签：前端 GDe() 把 costMultiplier 渲染成 "Nx 倍率"（main.pretty.txt L11814/17427）。
-  // 插件把它带进模型名，让用户/路由在选模型时一眼看到贵贱（F29/F30）。
-  const multText = (v) => {
+  // 倍率用 magpie 标准字段 rate（格式 "x0.97"），GUI 渲染成浅灰徽章 "0.97×"（两位小数 × 号）。
+  // 不再手写进模型名——避免和 GUI 的 rate 徽章重复（freepi 同款：rate + limit 两个徽章）。
+  const rateOf = (v) => {
     const n = Number(v)
-    return Number.isFinite(n) && n >= 0 ? `${Number(n.toFixed(2))}x` : ""
+    return Number.isFinite(n) && n >= 0 ? `x${n.toFixed(2)}` : ""
   }
   const models = {}
   for (const m of doc.models) {
@@ -78,17 +78,21 @@ export async function loadModels(token, fetchImpl = fetch) {
     const cats = [...(catsById[m.id] ?? [])].filter(Boolean)
     const tag = cats.map((c) => CAT_LABEL[c] || c).join("/")
     const base = m.label || m.id
-    const mult = multText(m.costMultiplier)
-    // 名字里带 [对话 · 0.1x]、[作曲] 等；magpie 模型下拉与 GUI 测试都显示这串
-    const badges = [tag, mult ? `${mult}倍率` : ""].filter(Boolean).join(" · ")
+    // 名字只留分类标注；倍率/上下文交给 rate + limit 标准字段由 GUI 渲染徽章
+    const name = tag ? `${base} [${tag}]` : base
     // metrics 实测是 [{label,value}] 文字标签，读不到数字窗口；上下文用实测 SSE 自报值兜底
     const contextNum = Number(m.metrics?.contextWindow ?? m.metrics?.context ?? 0) || 1048576
-    models[m.id] = {
+    const outNum = Number(m.metrics?.maxOutput ?? 0) || 32768
+    const rate = rateOf(m.costMultiplier)
+    const entry = {
       id: m.id,
-      name: badges ? `${base} [${badges}]` : base,
+      name,
       context: contextNum,
-      maxTokens: Number(m.metrics?.maxOutput ?? 32768),
-      // 附加展示字段（magpie 忽略未知字段）
+      maxTokens: outNum,
+      // magpie 标准展示徽章：rate → "0.97×"，limit.context → "1M"（freepi 已验证）
+      limit: { context: contextNum, output: outNum },
+      ...(rate ? { rate } : {}),
+      // 附加字段（magpie 忽略未知字段）；costMultiplier 保留原值供程序读取
       category: m.category || "",
       categories: cats,
       availability: m.availability,
@@ -96,6 +100,7 @@ export async function loadModels(token, fetchImpl = fetch) {
       isDefault: m.isDefault,
       description: m.description || m.description_detail || "",
     }
+    models[m.id] = entry
   }
   return models
 }
