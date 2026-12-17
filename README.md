@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/icon.png" width="112" alt="MusicBuddy">
+
 # MusicBuddy for magpie
 
 ### 把 MusicBuddy 的 AG-UI 对话翻译成 OpenAI 接口：浏览器抓 token、在线模型目录、积分余额与每日登录核对一起接好。
@@ -212,6 +214,7 @@ src/agui.mjs           模型目录、会话创建、OpenAI → AG-UI 转换、A
 src/browser-login.mjs  隔离 Chromium 浏览器登录：查找浏览器、CDP 读 localStorage、页面横幅
 test.mjs               17 项离线测试（node --test test.mjs）
 package.json           magpie 清单：版本 0.1.0、内嵌图标 base64、maxConcurrency 2
+assets/icon.png        插件图标（512×512 PNG，与 package.json 内嵌的 base64 图标同源）
 ```
 
 ## 已知限制
