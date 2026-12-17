@@ -181,7 +181,7 @@ magpie plugin add <本目录绝对路径>
 # 2. 登录：选「浏览器登录（自动抓 token）」或「粘贴访问令牌」
 magpie plugin login musicbuddy
 
-# 3. 打开 provider（旧 README 的装配记录：add / login 后必做，否则 404）
+# 3. 打开 provider（add / login 后必做，否则 404）
 magpie provider on musicbuddy
 
 # 4. 验证
@@ -189,7 +189,7 @@ magpie provider test musicbuddy
 magpie provider list
 ```
 
-旧 README 的装配记录还提到：`plugin off/on`、重启、`quota refresh` 之后要重新跑一次 `magpie provider on musicbuddy`；不要随意停或重启 magpie。
+装配注意：`plugin off/on`、重启、`quota refresh` 之后要重新跑一次 `magpie provider on musicbuddy`；不要随意停或重启 magpie。
 
 测试：
 
